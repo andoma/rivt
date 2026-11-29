@@ -81,6 +81,30 @@ Connect to a tmux session:
 rivt tmux -CC new -A -s main
 ```
 
+## Remote sessions
+
+`rivtd` is a session daemon for Linux machines you connect into. It owns
+the shells, so sessions survive disconnects, sleep and network changes;
+`rivt --connect <name>` attaches to them from another machine, with no SSH
+or VPN. Devices find and trust each other through a small rendezvous
+service you host (`spike/rendezvous/`) and pairing codes.
+
+In short, once the rendezvous is deployed:
+
+```bash
+# on the server
+rivtd join <code>        # code from `rivt pair` / `rivtd pair` on a member
+rivtd install            # systemd --user service, listens on udp/7433
+
+# on the client
+rivt join <code>
+rivt --connect <server-name>
+```
+
+The first device founds the set with `rivt join` or `rivtd join` and no
+code. See [doc/manual.md](doc/manual.md) for the full setup, including
+keeping the daemon running after logout, upgrades and limitations.
+
 ## License
 
 MIT
