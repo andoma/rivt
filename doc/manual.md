@@ -29,7 +29,19 @@ set.
 
 Deploy it once from `spike/rendezvous/` (`wrangler deploy`) and note its
 URL, e.g. `https://rivt-rendezvous.<you>.workers.dev`. You never type
-this URL on most devices: it travels inside pairing codes.
+this URL on most devices: it travels inside pairing codes. A brand-new
+`workers.dev` subdomain can take a few minutes to get its TLS
+certificate; until then HTTPS requests fail with a handshake error.
+
+Then give the Worker a Cloudflare TURN key, so devices that cannot reach
+each other directly or by hole punching can fall back to a relay. Create
+one under **Realtime → TURN Server** in the dashboard and store it:
+```
+wrangler secret put TURN_KEY_ID
+wrangler secret put TURN_KEY_API_TOKEN
+```
+Without it, `/turn/credentials` returns an error and connections across
+NATs or corporate firewalls fail with "no punched/relayed path".
 
 The very first device you set up (server or client, doesn't matter)
 **founds** the set: at its join prompt, press Enter instead of pasting
@@ -217,11 +229,8 @@ you built before certs carried a unique subject).
 
 ## Current limitations
 
-- **Direct reachability only.** A client reaches a server when the
-  server's advertised address is reachable (same LAN, or a public /
-  port-forwarded `udp/7433`). NAT / jump-host traversal is in progress.
-- **Membership reload.** Enroll a server before starting its daemon, or
-  restart the daemon after pairing, until in-place membership reload
-  lands.
+- **UDP only.** Direct, hole-punched and TURN-relayed paths all use
+  UDP; the TURN client ignores TCP/TLS relay URLs, so a network that
+  blocks outbound UDP entirely cannot connect.
 - **Kitty graphics** are not carried in remote snapshots (they reappear
   when the app redraws).
