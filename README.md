@@ -19,16 +19,24 @@ Dependencies (install via your package manager):
 
 ```
 freetype2 harfbuzz fontconfig
-xcb xcb-keysyms xcb-icccm xkbcommon xkbcommon-x11 x11-xcb x11
-egl glesv2
+xcb xcb-keysyms xcb-icccm xcb-xkb xkbcommon xkbcommon-x11 x11-xcb x11
+egl glesv2 gl
+openssl
 ```
+
+The QUIC remote transport (`RIVT_QUIC`, on by default) downloads pinned
+picoquic and picotls from GitHub at configure time, so the first configure
+needs git and network access. Pass `-DRIVT_QUIC=OFF` to build without it.
+
+If freetype2 is not found, only the `rivtd` daemon is built. Pass
+`-DRIVT_UI=ON` to make a missing UI dependency a configure error instead.
 
 On Ubuntu/Debian:
 
 ```bash
-sudo apt install build-essential cmake ninja-build \
-  libfreetype-dev libharfbuzz-dev libfontconfig-dev \
-  libxcb1-dev libxcb-keysyms1-dev libxcb-icccm4-dev \
+sudo apt install build-essential cmake ninja-build pkg-config git \
+  libssl-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+  libxcb1-dev libxcb-keysyms1-dev libxcb-icccm4-dev libxcb-xkb-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libx11-dev \
   libegl-dev libgles2-mesa-dev libgl-dev
 ```
