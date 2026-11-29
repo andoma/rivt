@@ -5,7 +5,7 @@ Usage: test_daemon.py <path-to-rivtd>"""
 import os, socket, struct, subprocess, sys, tempfile, time
 
 RIVTD = sys.argv[1]
-PROTO_VERSION = 4
+PROTO_VERSION = 5
 # control message types
 HELLO, LIST, CREATE, ATTACH, DETACH, RESIZE, KILL = 1, 2, 3, 4, 5, 6, 7
 SPLIT, CLOSE_PANE, NEW_WINDOW, CLOSE_WINDOW, FETCH_SCROLLBACK, UPGRADE = 8, 9, 10, 11, 12, 13
@@ -28,6 +28,12 @@ class Conn:
         self.s.connect(path)
         self.s.settimeout(10)
         self.buf = b""
+        self.seq = 0
+
+    def send_input(self, pane, data):
+        # v5: PANE_IN carries a u32 input seq ahead of the bytes.
+        self.seq += 1
+        self.frame(pane, PANE_IN, struct.pack("<I", self.seq) + data)
 
     def frame(self, channel, ftype, payload=b""):
         self.s.sendall(struct.pack("<IHH", len(payload), channel, ftype) + payload)
@@ -147,7 +153,7 @@ def main():
         assert ch == pane and ty == PANE_SNAPSHOT and len(snap) > 100
         print(f"attach ok: session {sid} pane {pane}, snapshot {len(snap)} bytes")
 
-        a.frame(pane, PANE_IN, b"printf 'OUT:%s\\n' rivt_marker_123\n")
+        a.send_input(pane, b"printf 'OUT:%s\\n' rivt_marker_123\n")
         a.collect_output(pane, b"OUT:rivt_marker_123")
         print("echo roundtrip ok")
 
@@ -155,7 +161,7 @@ def main():
         a.frame(0, RESIZE, struct.pack("<HH", 100, 30))
         _, _, lcols, lrows, lpanes = parse_layout(a.expect_control(LAYOUT))
         assert (lcols, lrows) == (100, 30) and lpanes[0][3:] == (100, 30)
-        a.frame(pane, PANE_IN, b"stty size\n")
+        a.send_input(pane, b"stty size\n")
         a.collect_output(pane, b"30 100")
         print("resize ok (stty reports 30 100)")
 
@@ -164,7 +170,7 @@ def main():
         for i in range(200):
             a.frame(0, RESIZE, struct.pack("<HH", 80 + (i % 40), 20 + (i % 15)))
         a.frame(0, RESIZE, struct.pack("<HH", 100, 30))
-        a.frame(pane, PANE_IN, b"stty size\n")
+        a.send_input(pane, b"stty size\n")
         a.collect_output(pane, b"30 100")
         elapsed = time.time() - t0
         assert elapsed < 5, f"resize storm took {elapsed:.1f}s"
@@ -177,10 +183,10 @@ def main():
         pane2 = [g[0] for g in lpanes if g[0] != pane][0]
         widths = sorted(g[3] for g in lpanes)
         assert sum(widths) + 1 == 100, f"widths {widths} + divider != 100"
-        a.frame(pane2, PANE_IN, b"printf 'P2:%s\\n' works\n")
+        a.send_input(pane2, b"printf 'P2:%s\\n' works\n")
         a.collect_output(pane2, b"P2:works")
         # first pane sees the narrower grid
-        a.frame(pane, PANE_IN, b"stty size\n")
+        a.send_input(pane, b"stty size\n")
         a.collect_output(pane, str(lpanes[0][4]).encode() + b" " + str(lpanes[0][3]).encode())
         print(f"split ok: panes {pane},{pane2} widths {widths}")
 
@@ -205,7 +211,7 @@ def main():
         _, lwid, _, _, lpanes = parse_layout(a.expect_control(LAYOUT))
         assert lwid == wid2 and wid2 != wid1 and len(lpanes) == 1
         pane3 = lpanes[0][0]
-        a.frame(pane3, PANE_IN, b"printf 'W2:%s\\n' hello\n")
+        a.send_input(pane3, b"printf 'W2:%s\\n' hello\n")
         a.collect_output(pane3, b"W2:hello")
         a.frame(0, CLOSE_WINDOW, struct.pack("<I", wid2))
         p = a.expect_control(WINDOW_CLOSED)
@@ -214,7 +220,7 @@ def main():
         print(f"windows ok: added {wid2}, pane {pane3} usable, closed")
 
         # --- push the marker beyond the snapshot tail with 2500 lines ---
-        a.frame(pane, PANE_IN, b"seq 1 2500\n")
+        a.send_input(pane, b"seq 1 2500\n")
         a.collect_output(pane, b"\r\n2500", timeout=30)
         time.sleep(0.3)
 
@@ -286,7 +292,7 @@ def main():
         _, _, omitted2 = parse_snapshot(snap)
         assert omitted2 > 0
         # The shell is the same process on the same PTY: still interactive.
-        c.frame(pane, PANE_IN, b"printf 'ALIVE:%s\\n' yes\n")
+        c.send_input(pane, b"printf 'ALIVE:%s\\n' yes\n")
         c.collect_output(pane, b"ALIVE:yes")
         # Full history survived the exec: the deep marker is still there.
         assert fetch_until_marker(c, pane, omitted2), "history lost across upgrade"
@@ -302,7 +308,7 @@ def main():
         b.recv_frame()
 
         # --- shell exit closes pane and session ---
-        b.frame(pane, PANE_IN, b"exit\n")
+        b.send_input(pane, b"exit\n")
         seen = set()
         deadline = time.time() + 10
         while (PANE_EXITED not in seen or SESSION_CLOSED not in seen) and time.time() < deadline:
