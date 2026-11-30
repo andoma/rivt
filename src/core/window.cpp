@@ -404,10 +404,12 @@ void Window::mark_closing(const char *reason) {
 bool Window::init_remote_quic(const std::string &display_name,
                               const std::vector<net::Candidate> &candidates,
                               const std::string &peer_sig_id,
-                              const std::string &rendezvous) {
+                              const std::string &rendezvous,
+                              const std::string &session, bool fresh) {
     m_platform = Platform::create();
     if (!m_platform) return false;
-    std::string title = "rivt [" + display_name + "]";
+    std::string title = "rivt [" + display_name +
+                        (session.empty() ? "" : " / " + session) + "]";
     if (!m_platform->create_window(m_win_w, m_win_h, title.c_str())) return false;
     if (!m_platform->create_gl_context()) return false;
     if (!m_renderer.init(m_config, m_platform->get_dpi_scale() * 96.0f)) return false;
@@ -427,7 +429,8 @@ bool Window::init_remote_quic(const std::string &display_name,
     m_platform->resize_window(m_win_w, m_win_h);
     m_renderer.set_viewport(m_win_w, m_win_h);
 
-    if (!attach_remote(display_name, candidates, peer_sig_id, rendezvous)) return false;
+    if (!attach_remote(display_name, candidates, peer_sig_id, rendezvous, session, fresh))
+        return false;
 
     m_platform->show_window();
     setup_callbacks();
@@ -436,7 +439,8 @@ bool Window::init_remote_quic(const std::string &display_name,
 
 bool Window::attach_remote(const std::string &display_name,
                            const std::vector<net::Candidate> &candidates,
-                           const std::string &peer_sig_id, const std::string &rendezvous) {
+                           const std::string &peer_sig_id, const std::string &rendezvous,
+                           const std::string &session, bool fresh) {
     m_remote_client = std::make_unique<RemoteClient>(m_loop);
     RemoteEndpoint ep;
     ep.candidates = candidates;
@@ -447,16 +451,21 @@ bool Window::attach_remote(const std::string &display_name,
         return false;
     }
     m_remote_controller = std::make_unique<RemoteController>(*m_remote_client, *this, *m_tabs);
-    m_remote_controller->set_peer_name(display_name);
+    m_remote_controller->set_peer_name(session.empty() ? display_name
+                                                       : display_name + " / " + session);
+    m_remote_controller->set_target_name(session);
     m_remote_controller->on_exit = [this]() {
         request_close("remote session ended");
     };
+    uint32_t target = fresh ? 0
+                    : session.empty() ? RemoteController::ATTACH_NEWEST
+                                      : RemoteController::ATTACH_NAMED;
     const auto &m = m_renderer.metrics();
     int bar_h = tab_bar_height();
     int cols = m.cell_width > 0 ? m_win_w / m.cell_width : 80;
     int rows = m.cell_height > 0 ? (m_win_h - bar_h - kBottomPad) / m.cell_height : 24;
     m_remote_controller->initialize(cols, rows, m.cell_width, m.cell_height, 0, bar_h,
-                                    RemoteController::ATTACH_NEWEST, /*kill_on_close=*/false);
+                                    target, /*kill_on_close=*/false);
     return true;
 }
 

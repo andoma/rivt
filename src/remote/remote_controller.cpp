@@ -12,14 +12,14 @@ RemoteController::RemoteController(RemoteClient &client, Window &window, TabMana
     : m_client(client), m_window(window), m_tabs(tabs) {
 
     m_client.on_hello_ok = [this]() {
-        if (m_target_sid == ATTACH_NEWEST) {
+        if (m_target_sid == ATTACH_NEWEST || m_target_sid == ATTACH_NAMED) {
             m_client.list_sessions();
         } else if (m_target_sid) {
             dbg("remote: attaching to session %u", m_target_sid);
             m_client.attach(m_target_sid);
         } else {
             dbg("remote: creating session (%dx%d)", m_cols, m_rows);
-            m_client.create_session("", "", m_cols, m_rows);
+            m_client.create_session(m_target_name, "", m_cols, m_rows);
         }
     };
 
@@ -39,7 +39,22 @@ RemoteController::RemoteController(RemoteClient &client, Window &window, TabMana
             }
             return;
         }
-        if (m_active || m_target_sid != ATTACH_NEWEST) return;
+        if (m_active) return;
+        if (m_target_sid == ATTACH_NAMED) {
+            // Names are not unique daemon-side; the newest match wins.
+            for (auto it = list.rbegin(); it != list.rend(); ++it) {
+                if (it->name == m_target_name) {
+                    dbg("remote: attaching to session '%s' (%u)",
+                        m_target_name.c_str(), it->id);
+                    m_client.attach(it->id);
+                    return;
+                }
+            }
+            dbg("remote: creating session '%s'", m_target_name.c_str());
+            m_client.create_session(m_target_name, "", m_cols, m_rows);
+            return;
+        }
+        if (m_target_sid != ATTACH_NEWEST) return;
         if (list.empty()) {
             m_client.create_session("", "", m_cols, m_rows);
         } else {

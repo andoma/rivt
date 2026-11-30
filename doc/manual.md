@@ -177,6 +177,17 @@ The session lives in the server's `rivtd`: drop the connection or close
 the window and it keeps running; reconnect and it's exactly as you left
 it, scrollback and split layout restored.
 
+A server can hold any number of sessions. To keep one per task, each in
+its own window, name them:
+```
+rivt --connect devbox --session backend   # attach to "backend", creating it if missing
+rivt --connect devbox --session infra     # a second, independent session
+rivt --connect devbox --new               # always start a new unnamed session
+```
+The session name shows in the window title. Names are not unique on the
+daemon: if two sessions share one (say, two windows created it at the
+same moment), `--session` attaches to the newest.
+
 ### Client admin
 ```
 rivt pair              # mint a code to add another device

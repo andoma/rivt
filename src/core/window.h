@@ -32,15 +32,19 @@ public:
                      bool kill_on_close);
     // Daemon on another machine over QUIC (candidate addresses race,
     // first handshake wins). Attaches to the newest session there,
-    // creating one if none exist.
+    // creating one if none exist; with session set, to the session of
+    // that name (created if missing); with fresh, to a new session.
     bool init_remote_quic(const std::string &display_name,
                           const std::vector<net::Candidate> &candidates,
                           const std::string &peer_sig_id = "",
-                          const std::string &rendezvous = "");
+                          const std::string &rendezvous = "",
+                          const std::string &session = "",
+                          bool fresh = false);
     // Attach a remote session into this (already-initialized) window.
     bool attach_remote(const std::string &display_name,
                        const std::vector<net::Candidate> &candidates,
-                       const std::string &peer_sig_id, const std::string &rendezvous);
+                       const std::string &peer_sig_id, const std::string &rendezvous,
+                       const std::string &session = "", bool fresh = false);
     // A window that opens showing the device picker (Ctrl-Shift-N).
     bool init_picker(const std::string &rendezvous);
     void render_if_needed();

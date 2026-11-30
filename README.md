@@ -99,6 +99,7 @@ rivtd install            # systemd --user service, listens on udp/7433
 # on the client
 rivt join <code>
 rivt --connect <server-name>
+rivt --connect <server-name> --session <task>   # one named session per window
 ```
 
 The first device founds the set with `rivt join` or `rivtd join` and no

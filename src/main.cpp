@@ -77,7 +77,10 @@ int main(int argc, char *argv[]) {
                 "usage:\n"
                 "  rivt                     local terminal\n"
                 "  rivt --pick              open the device picker (also Cmd/Ctrl-Shift-N)\n"
-                "  rivt --connect <name>    attach to a paired rivtd box\n"
+                "  rivt --connect <name>    attach to a paired rivtd box (newest session)\n"
+                "      --session <s>        attach to session <s> there, creating it if\n"
+                "                           missing: one named session per task/window\n"
+                "      --new                start a new session instead\n"
                 "  rivt join [code]         join your device set — paste a code from\n"
                 "                           `rivt pair` / `rivtd pair` on a paired device,\n"
                 "                           or run with no code to found a new set\n"
@@ -115,6 +118,8 @@ int main(int argc, char *argv[]) {
     std::string remote_socket;
     // Device name or host[:port] of a rivtd box; open_remote parses it.
     std::string connect_host;
+    std::string connect_session;  // --session: attach-or-create by name
+    bool connect_new = false;     // --new: always a fresh session
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--debug") == 0 || strcmp(argv[i], "-d") == 0) {
             debug_enabled() = true;
@@ -126,7 +131,19 @@ int main(int argc, char *argv[]) {
             remote_socket = argv[++i];
         } else if (strcmp(argv[i], "--connect") == 0 && i + 1 < argc) {
             connect_host = argv[++i];
+        } else if (strcmp(argv[i], "--session") == 0 && i + 1 < argc) {
+            connect_session = argv[++i];
+        } else if (strcmp(argv[i], "--new") == 0) {
+            connect_new = true;
         }
+    }
+    if ((!connect_session.empty() || connect_new) && connect_host.empty()) {
+        rivt::logmsg("rivt: --session and --new need --connect <name>\n");
+        return 2;
+    }
+    if (!connect_session.empty() && connect_new) {
+        rivt::logmsg("rivt: use either --session or --new, not both\n");
+        return 2;
     }
 
     use_home_if_no_cwd();
@@ -147,7 +164,8 @@ int main(int argc, char *argv[]) {
     // bar, dock, Cmd-N) assumes one process owning all windows.
     std::function<void()> new_window_action;
     std::vector<pid_t> spawned_windows;  // Linux: child rivt processes to reap
-    std::function<bool(const std::string &)> open_remote;  // connect to a named box
+    // Connect to a named box: (target, session name, fresh session).
+    std::function<bool(const std::string &, const std::string &, bool)> open_remote;
     std::vector<std::string> pending_connect;  // picker selections, opened at loop top
 
     create_tmux_window = [&](Pane *gateway) {
@@ -191,7 +209,8 @@ int main(int argc, char *argv[]) {
 
     // Connect to a device by name (directory lookup) or host[:port].
     // Returns false if it couldn't be set up.
-    open_remote = [&](const std::string &target) -> bool {
+    open_remote = [&](const std::string &target, const std::string &session,
+                      bool fresh) -> bool {
         std::vector<rivt::net::Candidate> candidates;
         std::string sig_id;
         if (target.find('.') == std::string::npos && target.find(':') == std::string::npos) {
@@ -221,7 +240,8 @@ int main(int argc, char *argv[]) {
             candidates.push_back({host, port, "direct"});
         }
         auto win = std::make_unique<Window>(base_config, loop);
-        if (!win->init_remote_quic(target, candidates, sig_id, rivt::net::rendezvous_url()))
+        if (!win->init_remote_quic(target, candidates, sig_id, rivt::net::rendezvous_url(),
+                                   session, fresh))
             return false;
         Window *raw = win.get();
         loop.add_fd(raw->event_fd(), [raw](uint32_t) { raw->platform()->process_events(); });
@@ -286,7 +306,7 @@ int main(int argc, char *argv[]) {
 #endif
 
     if (!connect_host.empty()) {
-        if (!open_remote(connect_host)) return 1;
+        if (!open_remote(connect_host, connect_session, connect_new)) return 1;
     } else if (pick) {
         create_picker_window();
         if (windows.empty()) return 1;
@@ -334,7 +354,7 @@ int main(int argc, char *argv[]) {
         if (!pending_connect.empty()) {
             std::vector<std::string> todo;
             todo.swap(pending_connect);
-            for (const auto &name : todo) open_remote(name);
+            for (const auto &name : todo) open_remote(name, "", false);
         }
 
         bool any_render = false;

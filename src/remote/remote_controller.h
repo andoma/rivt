@@ -24,15 +24,23 @@ public:
     ~RemoteController();
 
     static constexpr uint32_t ATTACH_NEWEST = 0xffffffff;
+    // Attach to the session named by set_target_name(), creating it
+    // under that name if the daemon has none.
+    static constexpr uint32_t ATTACH_NAMED = 0xfffffffe;
 
-    // Attach to session target_sid, a fresh session if 0, or the newest
-    // existing session (creating one if none) with ATTACH_NEWEST.
+    // Attach to session target_sid, a fresh session if 0, the newest
+    // existing session (creating one if none) with ATTACH_NEWEST, or the
+    // set_target_name() session with ATTACH_NAMED.
     // cols/rows: our window's grid; the daemon layout is sized to it.
     // kill_on_close: throwaway session — a clean window close kills it
     // (plain rivt semantics). A crash sends nothing, so it survives.
     void initialize(int cols, int rows, int cell_w, int cell_h,
                     int content_x, int content_y, uint32_t target_sid,
                     bool kill_on_close);
+
+    // Session name for ATTACH_NAMED, and the name given to a session
+    // created with target_sid 0. Set before initialize().
+    void set_target_name(const std::string &name) { m_target_name = name; }
 
     // Called by Window on a clean close (close button, quit).
     void notify_window_closing();
@@ -88,6 +96,7 @@ private:
     bool m_active = false;
     bool m_kill_on_close = false;
     uint32_t m_target_sid = 0;
+    std::string m_target_name;
     uint32_t m_session_id = 0;
     std::unordered_map<uint32_t, Tab *> m_windows;     // wid -> tab
     std::unordered_map<uint32_t, PaneEntry> m_pane_map;
