@@ -416,6 +416,182 @@ config involved.
 - The stream open frame is generic (`forward {kind: ssh-agent}`), so
   gpg-agent or other unix-socket forwards reuse the mechanism later.
 
+## X11 forwarding (proposed)
+
+Goal: what `ssh -Y` gives you. An X client started in a session on any
+daemon (`xeyes`, a plot window, a GUI debugger) opens its windows on the
+display of the machine the human is sitting at. Not a goal: making X
+over a WAN fast, or keeping X clients alive across detach (see
+Lifetime).
+
+### How agent forwarding works today (the template)
+
+The code differs from the section above in three ways that matter here:
+
+- Agent bytes travel as `AgentOpen`/`AgentData`/`AgentClose` control
+  messages on channel 0, so they share QUIC stream 0 with every other
+  control message rather than getting a stream of their own.
+- The target is the most recently connected client attached to the
+  session, not the most recently active one.
+- It is always on: any client with `SSH_AUTH_SOCK` set accepts streams.
+  There is no per-device opt-in yet.
+
+The agent can get away with this because its traffic is a few hundred
+bytes per signature. X11 cannot: one image upload is megabytes, and on
+stream 0 it would hold back resizes, pings and everything else on the
+control channel.
+
+### Shape
+
+```
+X client on server            rivtd                        rivt client          local X server
+  DISPLAY=:N  --connect-->  /tmp/.X11-unix/XN  ==QUIC stream==>  rewrite auth  -->  $DISPLAY
+                            (+ abstract @…/XN)   per connection   in setup msg
+```
+
+1. **Display per session.** At session creation rivtd picks a display
+   number N, from 10 upward like sshd's `X11DisplayOffset`. N is free
+   only if no `/tmp/.X11-unix/XN` file, no abstract socket
+   `@/tmp/.X11-unix/XN` (Linux) and no `/tmp/.XN-lock` exists. Shells
+   get `DISPLAY=:N`. N is part of the session state and goes in the
+   upgrade handover, so `--upgrade` re-listens on the same display, just
+   as `agent-<id>.sock` keeps its path.
+2. **Listening.** rivtd binds `/tmp/.X11-unix/XN` (mode 0600) and, on
+   Linux, also the abstract socket of the same name. Xlib and xcb try
+   the abstract name first, so holding it closes a squatting hole: if
+   another user could bind it, our X clients would connect to that
+   user's fake server. That matters because `/tmp/.X11-unix` is not
+   always sticky (it is `drwxrwxrwx` without `t` on dc-bobcat-dev-2), so
+   other users can unlink and replace the file socket, but not a bound
+   abstract one. Every accepted connection is checked with `SO_PEERCRED`
+   against the daemon's uid, which is what the abstract socket needs
+   since it has no file mode. No TCP listener: sshd's
+   `localhost:6010` exists for old Xlibs and would need a cookie to keep
+   other local users out.
+3. **One QUIC stream per X connection.** Each accepted connection gets a
+   forward channel of its own, so it maps to a QUIC stream of its own
+   via the same channel-to-stream mapping panes use. One X client's
+   image upload then cannot block pane output or another X client, and
+   QUIC flow control backpressures the X client by itself. Messages:
+   `FwdOpen {channel, kind}` on the control stream (daemon to client),
+   then raw bytes on the forward channel in both directions, then
+   `FwdClose {channel}`. The kind is `x11` now and could become
+   `ssh-agent` later, moving the agent off stream 0 as well.
+4. **Client side.** On `FwdOpen` the client connects to its local
+   display: `$DISPLAY` on Linux (Xorg, or XWayland under Wayland), and on
+   macOS the XQuartz socket. XQuartz sets
+   `DISPLAY=/private/tmp/com.apple.launchd.*/org.xquartz:0` for login
+   sessions; when rivt was started without it, fall back to
+   `launchctl getenv DISPLAY`. Connecting to that socket starts XQuartz
+   if it is not running. If there is no local display, or forwarding is
+   off on this device, the client answers `FwdClose` at once and the X
+   client prints "cannot open display".
+5. **Authentication.** The daemon side needs no cookie because the
+   socket is uid-checked, so the server needs no `xauth` entries at all.
+   Whatever auth the X client sends (none, or a stale entry from
+   `~/.Xauthority`) is replaced on the client: the first bytes of every
+   X connection are the setup request (byte order, protocol version,
+   auth name length, auth data length, padded name, padded data). The
+   client buffers until it has the full request, swaps in the local
+   display's `MIT-MAGIC-COOKIE-1` (read from `$XAUTHORITY` or
+   `~/.Xauthority` for that display), or empties the fields when the
+   local display needs no cookie (XQuartz's launchd socket), forwards
+   the request, and relays plain bytes from then on. This is the only
+   X11 parsing anywhere, and it is a fixed 12-byte header plus two
+   strings. The real cookie never leaves the client machine.
+6. **Trusted only, at first.** `ssh -X` hands out a cookie generated
+   with the SECURITY extension (`xauth generate … untrusted`), which
+   blocks reading other windows and the keyboard, but breaks many
+   applications; most people use `-Y`. Start with trusted forwarding
+   and treat untrusted as a later option: the client would generate the
+   untrusted cookie locally and use it in step 5 instead of the real
+   one.
+
+### Opt-in and routing
+
+Trusted forwarding gives the server full access to the local display:
+it can read keystrokes and screen contents of every window on it.
+That needs an explicit choice, stronger than the agent's.
+
+- **Client (device) setting:** `x11-forwarding = off | on`, default off,
+  and a `--forward-x11` flag for one connection. The client announces it
+  in Hello (a client-side capability bit), so the daemon only routes to
+  clients that said yes.
+- **Daemon setting:** whether sessions get `DISPLAY` at all. It has to be
+  decided at session creation because the environment is baked into
+  running shells. Setting `DISPLAY` when nothing will ever answer
+  changes behaviour (programs pick GUI backends or GUI askpass helpers
+  and then fail), so default to off and set it per daemon config. A
+  session created while it was off never gets X11.
+- **Routing:** like the agent, but most recently *active* client among
+  those attached to the session with forwarding on, as the section
+  above intended. A connection stays pinned to the client chosen when it
+  was accepted.
+
+### Lifetime
+
+An X connection is a live socket to one specific X server, and its
+client-side state cannot be replayed on reattach. So when the client a
+connection is pinned to detaches, disconnects or roams to a new
+connection that does not resume, the stream is closed and the X client
+gets a broken connection (most exit). This is exactly how `ssh -Y`
+behaves when ssh dies. Sessions and shells survive; only the X clients
+die. Daemon `--upgrade` drops open X connections too, unless the
+handover learns to pass stream fds, which agent streams do not do
+either. The listening socket and `DISPLAY` survive.
+
+QUIC connection migration (Roaming) keeps streams alive across address
+changes, so a laptop changing networks does not kill X clients as long
+as the QUIC connection itself survives.
+
+### Performance
+
+X11 is round-trip heavy (`InternAtom`, `GetProperty`, sync calls during
+startup and on every resize). The relay itself adds only a few
+milliseconds (see Measured), so the RTT is mostly the distance between
+the two machines; expect what `ssh -Y` gives over the same path:
+fine for dialogs, xterm, plots and gitk, slow to start for toolkit apps,
+poor for browsers or anything that streams big images. Separate streams
+avoid head-of-line blocking between connections, but nothing can remove
+the round trips within one. Compression (`ssh -C`) is a possible later
+option for image-heavy clients. Anything better needs a remote-desktop
+protocol and is out of scope.
+
+### Compatibility
+
+Unknown control messages are ignored, so an old client never answers
+`FwdOpen`. The daemon must therefore time out an unanswered open, or,
+better, open only to clients whose Hello advertised forwarding; an old
+client then never gets one. An old daemon never sends `FwdOpen` and
+never sets `DISPLAY`. No `PROTO_VERSION` bump is needed.
+
+### Implementation order
+
+1. Protocol: `FwdOpen`/`FwdClose`, forward channels mapped to their own
+   QUIC streams in both directions, the Hello capability bit.
+2. Daemon: display allocation, both listeners, peer check, `DISPLAY` in
+   the shell env, the handover field.
+3. Client: local display connect, setup-request auth rewrite, the
+   config switch and `--forward-x11`.
+4. Tests: in `tests/test_daemon.py`, a fake client that accepts the
+   forward and checks the relayed setup bytes. End to end on Linux:
+   a throwaway `rivtd --listen 7434`, a client with `DISPLAY` pointing
+   at `Xvfb :77`, then `xdpyinfo` and `xeyes` in the session. Then
+   XQuartz on the Mac against dc-bobcat-dev-2.
+5. Later: untrusted mode, moving the agent onto forward channels, and
+   most-recently-active routing for both.
+
+### Open questions
+
+- Channel ids: pane ids and forward channels share the 16-bit channel
+  space. Reserve a range for forwards (for example `0xF000` and up), or
+  allocate from one counter?
+- Should a session be able to turn X11 on after creation, for new panes
+  only, accepting that existing shells lack `DISPLAY`?
+- Wayland-native forwarding (waypipe) is a separate kind of byte relay
+  and could reuse the forward channel. Worth designing for now, or just
+  leaving the `kind` field open?
+
 ## Daemon/UI split (phase 1 design)
 
 The tmux integration already forced the right shape onto the codebase;
