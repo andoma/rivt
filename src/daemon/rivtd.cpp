@@ -18,6 +18,7 @@
 #include "net/rendezvous.h"
 #include "net/signaling.h"
 #include "net/turn.h"
+#include "net/x11.h"
 #include <arpa/inet.h>
 #include "proto/frame.h"
 #include "proto/messages.h"
@@ -50,6 +51,13 @@ namespace rivt {
 using proto::MsgType;
 
 static constexpr size_t CLIENT_OUT_MAX = 8 << 20;  // kill client past this
+// Forwarded connections stop reading while a unix client's queue is
+// above this, and resume below the low mark (QUIC uses its own marks).
+static constexpr size_t FWD_UNIX_HIGH_WATER = 2 << 20;
+static constexpr size_t FWD_UNIX_LOW_WATER = 512 << 10;
+// Bytes from the client an X client has not read yet; past this the
+// X client is stuck and its connection is closed.
+static constexpr size_t FWD_OUT_MAX = 32 << 20;
 // Attach ships the screen plus this much recent history in one frame;
 // the client fetches deeper scrollback on demand (request_scrollback).
 // Keep it small: the snapshot is frame-atomic, so nothing renders until
@@ -78,6 +86,22 @@ struct Client {
     // failed: over UPLOAD_MAX, already answered; later chunks dropped.
     struct Upload { std::string data; bool failed = false; };
     std::unordered_map<uint32_t, Upload> uploads;
+    uint32_t caps = 0;           // Hello client caps (proto::CCAP_*)
+    uint64_t last_active = 0;    // daemon activity counter at last input
+    // Forward channels (X11 connections) routed to this client, by
+    // channel. fd is -1 once our side closed; the entry lives on until
+    // the client's FWD_CLOSE arrives, so the channel is never reused
+    // while frames of the old connection may still be in flight.
+    struct Fwd {
+        int fd = -1;
+        uint32_t sid = 0;
+        bool sent_close = false;
+        bool read_paused = false;
+        bool write_armed = false;
+        std::string out;
+        size_t out_off = 0;
+    };
+    std::map<uint16_t, Fwd> fwds;
 };
 
 // One window = one tab client-side. Layout is per window, in cell units
@@ -97,6 +121,12 @@ struct Session {
     // connection becomes a stream bridged to the attached client.
     int agent_fd = -1;
     std::string agent_path;
+    // X11 forwarding: shells get DISPLAY=:N, served by rivtd and relayed
+    // to the most recently active attached client that accepts X11.
+    net::x11::Display x11;
+    std::string display() const {
+        return x11.open() ? ":" + std::to_string(x11.number) : std::string();
+    }
 
     size_t pane_count() const {
         size_t n = 0;
@@ -124,7 +154,8 @@ struct PaneRef {
 
 static constexpr size_t PANE_RING_MAX = 256 * 1024;
 
-static constexpr uint32_t HANDOVER_VERSION = 1;
+// 2: per-session X11 display number. Version 1 files are still read.
+static constexpr uint32_t HANDOVER_VERSION = 2;
 
 class Daemon {
     // Agent forwarding streams: one per accepted connection on a
@@ -155,7 +186,13 @@ public:
         // Restored shells inherited SSH_AUTH_SOCK from the previous
         // daemon; the path is deterministic per session id, so re-listen
         // on the same paths and their env stays valid across upgrades.
-        for (auto &[sid, sess] : m_sessions) session_agent_init(sess);
+        for (auto &[sid, sess] : m_sessions) {
+            session_agent_init(sess);
+            // Same display number again, so restored shells' DISPLAY
+            // stays valid (-1: the session had none).
+            if (m_handover_x11.count(sid)) session_x11_init(sess, m_handover_x11[sid]);
+        }
+        m_handover_x11.clear();
         // Signals via signalfd: SIGCHLD for reaping, SIGTERM/SIGINT to quit.
         sigset_t mask;
         sigemptyset(&mask);
@@ -221,7 +258,10 @@ public:
             };
             m_quic->on_drained = [this](net::QuicEngine::Conn *conn) {
                 Client *c = (Client *)conn->user;
-                if (c) resume_session_panes(c->attached);
+                if (c) {
+                    resume_session_panes(c->attached);
+                    fwd_resume_reads(c);
+                }
             };
 
             // Publish to the device directory, if configured. Blocking
@@ -483,6 +523,8 @@ public:
 
     int run() {
         while (m_loop.poll(-1)) sweep();
+        // Leave no display sockets behind in /tmp/.X11-unix.
+        for (auto &[sid, sess] : m_sessions) session_x11_close(sess);
         return 0;
     }
 
@@ -601,6 +643,8 @@ private:
             const uint8_t *payload = (const uint8_t *)in.data() + proto::FRAME_HEADER_SIZE;
             if (h.channel == 0)
                 handle_control(c, (MsgType)h.type, payload, h.len);
+            else if (h.channel >= proto::FWD_CHANNEL_MIN)
+                handle_fwd_frame(c, h.channel, h.type, payload, h.len);
             else if (h.type == proto::PANE_IN)
                 handle_pane_input(c, h.channel, payload, h.len);
             in.erase(0, total);
@@ -670,6 +714,7 @@ private:
             c->out.clear();
             c->out_off = 0;
         }
+        if (c->out.size() - c->out_off < FWD_UNIX_LOW_WATER) fwd_resume_reads(c);
         bool want_write = c->out_off < c->out.size();
         if (want_write != c->write_armed) {
             c->write_armed = want_write;
@@ -706,6 +751,7 @@ private:
                 return;
             }
             c->hello = true;
+            c->caps = r.remaining() >= 4 ? r.u32() : 0;
             proto::Writer w;
             w.u32(proto::PROTO_VERSION);
             // Daemon epoch: pane output offsets are only comparable
@@ -753,6 +799,7 @@ private:
                 return;
             }
             c->attached = sid;
+            fwd_close_detached(c);
             Session &s = it->second;
             proto::Writer w;
             w.u32(sid);
@@ -807,6 +854,7 @@ private:
         }
         case MsgType::Detach:
             c->attached = 0;
+            fwd_close_detached(c);
             break;
         case MsgType::Resize: {
             int cols = r.u16(), rows = r.u16();
@@ -969,6 +1017,7 @@ private:
         memcpy(&seq, data, 4);
         it->second.in_seq = seq;
         it->second.in_client = c;
+        c->last_active = ++m_activity;
         it->second.pane->write((const char *)data + 4, len - 4);
     }
 
@@ -1007,6 +1056,8 @@ private:
         s.rows = rows;
         m_sessions.emplace(sid, std::move(s));
         session_agent_init(m_sessions.at(sid));
+        // Decided once per session: DISPLAY is baked into its shells.
+        if (net::config_switch("serve-x11")) session_x11_init(m_sessions.at(sid), -1);
 
         uint16_t pid = add_window(m_sessions.at(sid), cwd);
         if (!pid) {
@@ -1029,9 +1080,9 @@ private:
     // Create a window with one shell pane; announces WindowAdded and the
     // window's layout to attached clients. Returns the pane id, 0 on failure.
     uint16_t add_window(Session &s, const std::string &cwd) {
-        uint16_t pid = m_next_pane++;
+        uint16_t pid = alloc_pane_id();
         auto pane = std::make_unique<Pane>(s.cols, s.rows, m_config);
-        if (!pane->spawn_shell(m_loop, cwd, s.agent_path)) return 0;
+        if (!pane->spawn_shell(m_loop, cwd, s.agent_path, s.display())) return 0;
 
         SrvWindow win;
         win.id = m_next_wid++;
@@ -1182,10 +1233,11 @@ private:
         auto wit = std::find_if(s.windows.begin(), s.windows.end(),
                                 [wid](const SrvWindow &w) { return w.id == wid; });
         if (wit == s.windows.end()) return;
-        uint16_t pid = m_next_pane++;
+        uint16_t pid = alloc_pane_id();
         auto pane = std::make_unique<Pane>(target->screen().cols(),
                                            target->screen().rows(), m_config);
-        if (!pane->spawn_shell(m_loop, osc7_path(target->cwd), s.agent_path)) return;
+        if (!pane->spawn_shell(m_loop, osc7_path(target->cwd), s.agent_path, s.display()))
+            return;
         if (!wit->layout.split(target, pane.get(), dir)) {
             pane->detach(m_loop);
             pane->pty().close();
@@ -1227,6 +1279,7 @@ private:
             unlink(s.agent_path.c_str());
             s.agent_fd = -1;
         }
+        session_x11_close(s);
         for (auto it = m_agent_streams.begin(); it != m_agent_streams.end();) {
             if (it->second.sid == s.id) {
                 m_loop.remove_fd(it->second.fd);
@@ -1364,6 +1417,197 @@ private:
         dbg("rivtd: agent stream %u closed", id);
     }
 
+    // ---------------- X11 forwarding ----------------
+
+    // Pane ids double as channel ids: keep them below the forward
+    // channel range, and skip ids still in use after a wrap.
+    uint16_t alloc_pane_id() {
+        for (uint32_t i = 0; i < proto::FWD_CHANNEL_MIN; i++) {
+            uint16_t id = m_next_pane;
+            m_next_pane = m_next_pane + 1 >= proto::FWD_CHANNEL_MIN ? 1 : m_next_pane + 1;
+            if (id != 0 && id < proto::FWD_CHANNEL_MIN && !m_panes.count(id)) return id;
+        }
+        return 0;
+    }
+
+    void session_x11_init(Session &s, int preferred) {
+        if (!net::x11::open_display(s.x11, preferred)) {
+            rivt::logmsg("rivtd: session %u: no free X11 display, X11 forwarding off\n", s.id);
+            return;
+        }
+        if (preferred >= 0 && s.x11.number != preferred)
+            rivt::logmsg("rivtd: session %u: display :%d was taken during the upgrade; "
+                         "its shells still have DISPLAY=:%d, new panes get :%d\n",
+                         s.id, preferred, preferred, s.x11.number);
+        uint32_t sid = s.id;
+        for (int fd : {s.x11.fd_path, s.x11.fd_abstract})
+            if (fd >= 0) m_loop.add_fd(fd, [this, sid, fd](uint32_t) { x11_accept(sid, fd); });
+        rivt::logmsg("rivtd: session %u serves X11 on DISPLAY=:%d\n", s.id, s.x11.number);
+    }
+
+    void session_x11_close(Session &s) {
+        if (!s.x11.open()) return;
+        for (auto &c : m_clients)
+            for (auto &[ch, f] : c->fwds)
+                if (f.sid == s.id && f.fd >= 0) fwd_local_closed(c.get(), ch);
+        for (int fd : {s.x11.fd_path, s.x11.fd_abstract})
+            if (fd >= 0) m_loop.remove_fd(fd);
+        net::x11::close_display(s.x11);
+    }
+
+    void x11_accept(uint32_t sid, int lfd) {
+        int cfd;
+        while ((cfd = accept4(lfd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC)) >= 0) {
+            if (!net::x11::peer_is_self(cfd)) {
+                rivt::logmsg("rivtd: X11 connection from another uid refused\n");
+                ::close(cfd);
+                continue;
+            }
+            // The most recently active attached client that accepts
+            // X11; ties go to the newest connection.
+            Client *target = nullptr;
+            for (auto &c : m_clients)
+                if (!c->dead && c->hello && c->attached == sid && (c->caps & proto::CCAP_X11) &&
+                    (!target || c->last_active >= target->last_active))
+                    target = c.get();
+            if (!target) {
+                dbg("rivtd: X11 connection on session %u: no client forwards X11", sid);
+                ::close(cfd);
+                continue;
+            }
+            uint16_t ch = 0;
+            for (uint32_t i = proto::FWD_CHANNEL_MIN; i <= proto::FWD_CHANNEL_MAX; i++)
+                if (!target->fwds.count((uint16_t)i)) { ch = (uint16_t)i; break; }
+            if (!ch) {
+                ::close(cfd);
+                continue;
+            }
+            Client::Fwd &f = target->fwds[ch];
+            f.fd = cfd;
+            f.sid = sid;
+            m_loop.add_fd(cfd, [this, target, ch](uint32_t ev) { fwd_event(target, ch, ev); });
+            uint8_t kind = proto::FWD_KIND_X11;
+            send_frame(target, ch, proto::FWD_OPEN, &kind, 1);
+            dbg("rivtd: X11 connection on session %u -> channel %u", sid, ch);
+        }
+    }
+
+    bool fwd_over(Client *c, bool high) {
+        if (c->quic)
+            return c->quic->queued() > (high ? net::QuicEngine::SEND_HIGH_WATER
+                                             : net::QuicEngine::SEND_LOW_WATER);
+        return c->out.size() - c->out_off > (high ? FWD_UNIX_HIGH_WATER : FWD_UNIX_LOW_WATER);
+    }
+
+    void fwd_update_interest(Client::Fwd &f) {
+        m_loop.modify_fd(f.fd, (f.read_paused ? 0 : EV_READ) | (f.write_armed ? EV_WRITE : 0));
+    }
+
+    void fwd_event(Client *c, uint16_t ch, uint32_t ev) {
+        auto it = c->fwds.find(ch);
+        if (c->dead || it == c->fwds.end() || it->second.fd < 0) return;
+        Client::Fwd &f = it->second;
+        if (ev & EV_WRITE) fwd_flush(f);
+        // On hangup, drain what is left regardless of backpressure: it
+        // is bounded by the socket buffer, and the X client is gone.
+        bool hup = ev & (EV_HUP | EV_ERR);
+        if ((ev & EV_READ) || hup) {
+            uint8_t buf[65536];
+            for (;;) {
+                if (!hup && fwd_over(c, true)) {
+                    f.read_paused = true;
+                    fwd_update_interest(f);
+                    break;
+                }
+                ssize_t n = recv(f.fd, buf, sizeof buf, 0);
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) {
+                    fwd_local_closed(c, ch);
+                    return;
+                }
+                send_frame(c, ch, proto::FWD_DATA, buf, (size_t)n);
+                if (c->dead) return;
+            }
+        }
+        if (hup) fwd_local_closed(c, ch);
+    }
+
+    void fwd_resume_reads(Client *c) {
+        if (c->fwds.empty() || fwd_over(c, false)) return;
+        for (auto &[ch, f] : c->fwds)
+            if (f.fd >= 0 && f.read_paused) {
+                f.read_paused = false;
+                fwd_update_interest(f);
+            }
+    }
+
+    void fwd_flush(Client::Fwd &f) {
+        while (f.out_off < f.out.size()) {
+            ssize_t n = send(f.fd, f.out.data() + f.out_off, f.out.size() - f.out_off,
+                             MSG_NOSIGNAL);
+            if (n > 0) { f.out_off += (size_t)n; continue; }
+            if (n < 0 && errno == EINTR) continue;
+            break;  // EAGAIN, or a hard error the read side sees as HUP
+        }
+        if (f.out_off == f.out.size()) {
+            f.out.clear();
+            f.out_off = 0;
+        }
+        bool want = f.out_off < f.out.size();
+        if (want != f.write_armed) {
+            f.write_armed = want;
+            fwd_update_interest(f);
+        }
+    }
+
+    // Our end of a forward is done: close the socket, tell the client.
+    // The entry stays until the client's FWD_CLOSE frees the channel.
+    void fwd_local_closed(Client *c, uint16_t ch) {
+        auto it = c->fwds.find(ch);
+        if (it == c->fwds.end()) return;
+        Client::Fwd &f = it->second;
+        if (f.fd >= 0) {
+            m_loop.remove_fd(f.fd);
+            ::close(f.fd);
+            f.fd = -1;
+            f.out.clear();
+            f.out_off = 0;
+        }
+        if (!f.sent_close) {
+            f.sent_close = true;
+            static const uint8_t none = 0;
+            send_frame(c, ch, proto::FWD_CLOSE, &none, 0);
+        }
+    }
+
+    void handle_fwd_frame(Client *c, uint16_t ch, uint16_t type, const uint8_t *data,
+                          size_t len) {
+        auto it = c->fwds.find(ch);
+        if (it == c->fwds.end()) return;
+        Client::Fwd &f = it->second;
+        if (type == proto::FWD_DATA) {
+            if (f.fd < 0) return;
+            f.out.append((const char *)data, len);
+            fwd_flush(f);
+            if (f.out.size() - f.out_off > FWD_OUT_MAX) {
+                rivt::logmsg("rivtd: X11 client on channel %u not reading, closing\n", ch);
+                fwd_local_closed(c, ch);
+            }
+        } else if (type == proto::FWD_CLOSE) {
+            if (f.fd >= 0) fwd_flush(f);  // best effort: the X server's last words
+            fwd_local_closed(c, ch);
+            c->fwds.erase(ch);
+        }
+    }
+
+    // A client that detaches (or attaches elsewhere) stops serving the
+    // X clients of the session it left, exactly like ssh -Y exiting.
+    void fwd_close_detached(Client *c) {
+        for (auto &[ch, f] : c->fwds)
+            if (f.fd >= 0 && f.sid != c->attached) fwd_local_closed(c, ch);
+    }
+
     // ---------------- deferred cleanup ----------------
 
     // Remove a pane whose PTY is already dead/closed: notify clients,
@@ -1420,6 +1664,12 @@ private:
                 if (c->dead) {
                     for (auto &[pid, ref] : m_panes)
                         if (ref.in_client == c.get()) ref.in_client = nullptr;
+                    for (auto &[ch, f] : c->fwds)
+                        if (f.fd >= 0) {
+                            m_loop.remove_fd(f.fd);
+                            ::close(f.fd);
+                        }
+                    c->fwds.clear();
                     for (auto it = m_agent_streams.begin(); it != m_agent_streams.end();) {
                         if (it->second.client == c.get()) {
                             m_loop.remove_fd(it->second.fd);
@@ -1496,6 +1746,7 @@ private:
             w.str(sess.name);
             w.u16((uint16_t)sess.cols);
             w.u16((uint16_t)sess.rows);
+            w.i32(sess.x11.number);
             w.u32((uint32_t)sess.windows.size());
             for (auto &win : sess.windows) {
                 w.u32(win.id);
@@ -1556,7 +1807,8 @@ private:
         unlink(file.c_str());
 
         proto::Reader r(data.data(), data.size());
-        if (r.u32() != 0x444E4852 || r.u32() != HANDOVER_VERSION || !r.ok) {
+        uint32_t magic = r.u32(), version = r.u32();
+        if (magic != 0x444E4852 || version < 1 || version > HANDOVER_VERSION || !r.ok) {
             rivt::logmsg("rivtd: incompatible handover file, starting fresh\n");
             return;
         }
@@ -1570,6 +1822,8 @@ private:
             sess.name = r.str();
             sess.cols = r.u16();
             sess.rows = r.u16();
+            int32_t x11 = version >= 2 ? r.i32() : -1;
+            if (x11 >= 0) m_handover_x11[sess.id] = x11;
             uint32_t nwin = r.u32();
             for (uint32_t j = 0; j < nwin && r.ok; j++) {
                 SrvWindow win;
@@ -1637,6 +1891,8 @@ private:
     // serving their established sessions until they have been silent
     // long enough to reap.
     std::unordered_map<uint32_t, AgentStream> m_agent_streams;
+    std::unordered_map<uint32_t, int> m_handover_x11;  // sid -> display, until init()
+    uint64_t m_activity = 0;  // bumped per pane input; orders clients by recency
     uint32_t m_next_agent_stream = 1;
     const uint32_t m_epoch = (uint32_t)time(nullptr) ^ (uint32_t)getpid();
 

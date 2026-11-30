@@ -16,6 +16,11 @@ class Identity;
 // line). Empty string when unconfigured.
 std::string rendezvous_url();
 
+// An on/off setting: $RIVT_<NAME> (name upper-cased, '-' -> '_'), else
+// the file ~/.config/rivt/<name>. On when the value is empty (a bare
+// file), "1", "on", "yes" or "true"; off when unset.
+bool config_switch(const std::string &name);
+
 // Persist the rendezvous URL to ~/.config/rivt/rendezvous (mkdir -p).
 bool set_rendezvous_url(const std::string &url);
 

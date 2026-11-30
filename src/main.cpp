@@ -81,6 +81,10 @@ int main(int argc, char *argv[]) {
                 "      --session <s>        attach to session <s> there, creating it if\n"
                 "                           missing: one named session per task/window\n"
                 "      --new                start a new session instead\n"
+                "      --forward-x11        let X clients in remote sessions open windows\n"
+                "                           on this display (like ssh -Y; also on with the\n"
+                "                           file ~/.config/rivt/forward-x11). The server's\n"
+                "                           rivtd needs ~/.config/rivt/serve-x11.\n"
                 "  rivt join [code]         join your device set — paste a code from\n"
                 "                           `rivt pair` / `rivtd pair` on a paired device,\n"
                 "                           or run with no code to found a new set\n"
@@ -135,8 +139,13 @@ int main(int argc, char *argv[]) {
             connect_session = argv[++i];
         } else if (strcmp(argv[i], "--new") == 0) {
             connect_new = true;
+        } else if (strcmp(argv[i], "--forward-x11") == 0) {
+            rivt::RemoteClient::set_forward_x11(true);
         }
     }
+    // Trusted X11 forwarding hands the server the local display: only
+    // when asked for, per run or per device.
+    if (rivt::net::config_switch("forward-x11")) rivt::RemoteClient::set_forward_x11(true);
     if ((!connect_session.empty() || connect_new) && connect_host.empty()) {
         rivt::logmsg("rivt: --session and --new need --connect <name>\n");
         return 2;

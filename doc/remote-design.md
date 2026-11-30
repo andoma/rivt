@@ -416,7 +416,7 @@ config involved.
 - The stream open frame is generic (`forward {kind: ssh-agent}`), so
   gpg-agent or other unix-socket forwards reuse the mechanism later.
 
-## X11 forwarding (proposed)
+## X11 forwarding
 
 Goal: what `ssh -Y` gives you. An X client started in a session on any
 daemon (`xeyes`, a plot window, a GUI debugger) opens its windows on the
@@ -581,16 +581,38 @@ never sets `DISPLAY`. No `PROTO_VERSION` bump is needed.
 5. Later: untrusted mode, moving the agent onto forward channels, and
    most-recently-active routing for both.
 
+### As implemented
+
+Decisions made while implementing, where the text above left a choice:
+
+- Forward channels are `0xF000`-`0xFFFE`, allocated per client, lowest
+  free first so QUIC streams get reused. Pane ids wrap below `0xF000`.
+  The open travels on the channel itself (`FWD_OPEN`, `FWD_DATA`,
+  `FWD_CLOSE` frames), so it is ordered with the data.
+- A channel is reused only after `FWD_CLOSE` has gone both ways; each
+  side answers a close it has not sent itself.
+- Settings: `serve-x11` (daemon, read at each session creation) and
+  `forward-x11` or `--forward-x11` (client), as files in
+  `~/.config/rivt/` or `RIVT_SERVE_X11` / `RIVT_FORWARD_X11`. The client
+  offers `CCAP_X11` in Hello; no `PROTO_VERSION` bump.
+- X11 is fixed at session creation; no later switch-on.
+- Shells get `DISPLAY=:N` and no `XAUTHORITY`.
+- A dead daemon's leftover socket file (ours, nobody accepting) is
+  reclaimed rather than skipped.
+- Backpressure: reading from an X client or the local X server pauses
+  while the connection's send queue is over the QUIC high-water mark
+  (2 MB for unix clients) and resumes on drain. A side that stops reading
+  for 32 MB gets its connection closed.
+- Local throughput (loopback QUIC, Xvfb): about 1 GB/s of `PutImage`,
+  with rivtd's memory flat.
+
 ### Open questions
 
-- Channel ids: pane ids and forward channels share the 16-bit channel
-  space. Reserve a range for forwards (for example `0xF000` and up), or
-  allocate from one counter?
-- Should a session be able to turn X11 on after creation, for new panes
-  only, accepting that existing shells lack `DISPLAY`?
 - Wayland-native forwarding (waypipe) is a separate kind of byte relay
-  and could reuse the forward channel. Worth designing for now, or just
-  leaving the `kind` field open?
+  and could reuse the forward channel with a new `kind`.
+- A client that exits without closing its QUIC connection is noticed only
+  after the 60 s idle timeout, so its X clients linger that long. Panes
+  have the same delay; sending a QUIC close on exit would fix both.
 
 ## Daemon/UI split (phase 1 design)
 

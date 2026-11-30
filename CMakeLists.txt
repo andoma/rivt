@@ -138,6 +138,7 @@ set(RIVT_SOURCES
     src/net/signaling.cpp
     src/net/ws_client.cpp
     src/net/turn.cpp
+    src/net/x11.cpp
 )
 
 if(APPLE)
@@ -317,6 +318,18 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 add_test(NAME snapshot COMMAND test_snapshot)
 
+add_executable(test_x11
+    tests/test_x11.cpp
+    src/net/x11.cpp
+)
+target_include_directories(test_x11 PRIVATE src)
+target_compile_options(test_x11 PRIVATE -Wall -Wextra -Wpedantic)
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_options(test_x11 PRIVATE -Og -ggdb -fsanitize=address)
+    target_link_options(test_x11 PRIVATE -fsanitize=address)
+endif()
+add_test(NAME x11 COMMAND test_x11)
+
 # Standalone TURN relay soak tester (manual diagnostic, not a ctest).
 add_executable(turn_soak
     tests/turn_soak.cpp
@@ -357,6 +370,7 @@ add_executable(rivtd
     src/net/signaling.cpp
     src/net/ws_client.cpp
     src/net/turn.cpp
+    src/net/x11.cpp
 )
 target_include_directories(rivtd PRIVATE src src/third_party ${picoquic_SOURCE_DIR}/picoquic)
 target_compile_options(rivtd PRIVATE -Wall -Wextra -Wpedantic)

@@ -30,7 +30,8 @@ enum PaneFrame : uint16_t {
 // proto::Writer primitives; str = u32 length + bytes.
 enum class MsgType : uint16_t {
     // client -> daemon
-    Hello = 1,          // u32 proto_version
+    Hello = 1,          // u32 proto_version, u32 client caps (CCAP_*;
+                        //   absent from older clients = 0)
     ListSessions = 2,   // -
     CreateSession = 3,  // str name, str cwd, u16 cols, u16 rows
     Attach = 4,         // u32 session_id, then 0..n resume entries
@@ -100,6 +101,25 @@ enum class MsgType : uint16_t {
 // HelloOk capability bits. Optional features ride on these instead of a
 // PROTO_VERSION bump, so mixed versions still connect.
 constexpr uint32_t CAP_UPLOAD = 1u << 0;   // UploadChunk / UploadDone
+
+// Hello capability bits: what the client offers the daemon.
+constexpr uint32_t CCAP_X11 = 1u << 0;     // accepts x11 forward channels
+
+// Forward channels: byte relays for connections accepted on the daemon
+// (today X11 clients on the session's DISPLAY), one channel per
+// connection so each rides its own QUIC stream. The daemon allocates
+// them per client from this range; pane ids stay below it. A channel is
+// free again only once FWD_CLOSE went both ways, so a late frame of an
+// old connection can never land in a new one.
+constexpr uint16_t FWD_CHANNEL_MIN = 0xF000;
+constexpr uint16_t FWD_CHANNEL_MAX = 0xFFFE;
+
+enum FwdFrame : uint16_t {
+    FWD_OPEN = 16,   // daemon -> client: u8 kind (FWD_KIND_*)
+    FWD_DATA = 17,   // both: raw bytes
+    FWD_CLOSE = 18,  // both: - ; answered with FWD_CLOSE unless already sent
+};
+constexpr uint8_t FWD_KIND_X11 = 1;
 
 constexpr size_t UPLOAD_CHUNK = 1 << 20;   // payload bytes per UploadChunk
 constexpr size_t UPLOAD_MAX = 64 << 20;    // per upload, daemon-enforced

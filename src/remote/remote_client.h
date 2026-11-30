@@ -4,6 +4,7 @@
 #include "net/quic_engine.h"
 #include "net/rendezvous.h"
 #include "net/signaling.h"
+#include "net/x11.h"
 #include "proto/wire.h"
 #include <cstdint>
 #include <functional>
@@ -93,6 +94,11 @@ public:
     // Upload a file (pasted image) to the daemon, chunked; returns the
     // upload id that on_upload_done reports. Requires CAP_UPLOAD.
     uint32_t upload_file(const std::string &ext, const std::string &data);
+    // X11 forwarding (ssh -Y style): when on, Hello offers CCAP_X11 and
+    // X clients in the attached session open windows on our display.
+    // Process-wide; set before connecting.
+    static void set_forward_x11(bool on) { s_forward_x11 = on; }
+    static bool forward_x11() { return s_forward_x11; }
     // Capability bits from the daemon's HelloOk (proto::CAP_*).
     uint32_t daemon_caps() const { return m_daemon_caps; }
 
@@ -157,6 +163,30 @@ private:
     void agent_flush(AgentBridge &b, uint32_t id);
     void agent_close(uint32_t id, bool notify);
     void agent_close_all();
+
+    // X11 forwarding: one local X server connection per forward channel.
+    // fd is -1 once our side closed; the entry waits for the daemon's
+    // FWD_CLOSE before the channel can be reused.
+    struct FwdBridge {
+        int fd = -1;
+        bool sent_close = false;
+        bool read_paused = false;
+        bool write_armed = false;
+        std::unique_ptr<net::x11::SetupRewriter> setup;
+        std::string out;
+        size_t out_off = 0;
+    };
+    std::unordered_map<uint16_t, FwdBridge> m_fwd;
+    static bool s_forward_x11;
+    void handle_fwd(uint16_t ch, uint16_t type, const uint8_t *data, size_t len);
+    void fwd_open(uint16_t ch, uint8_t kind);
+    void fwd_event(uint16_t ch, uint32_t ev);
+    void fwd_flush(FwdBridge &b);
+    void fwd_interest(FwdBridge &b);
+    void fwd_local_closed(uint16_t ch);
+    void fwd_resume_reads();
+    bool fwd_over(bool high) const;
+    void fwd_close_all();
 
     EventLoop &m_loop;
     RemoteEndpoint m_endpoint;

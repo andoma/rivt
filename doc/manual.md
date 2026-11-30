@@ -223,6 +223,27 @@ Files are private to you and deleted after a day. Needs a rivtd that
 supports uploads; an older one shows a notice instead. Not available in
 tmux windows.
 
+**X11 forwarding.** Like `ssh -Y`: X programs started in a session on a
+server (`xeyes`, a plot window, `gitk`) open their windows on the display
+of the machine you are sitting at. Off by default on both ends:
+
+- On the server, `touch ~/.config/rivt/serve-x11`. Sessions created
+  after that get `DISPLAY=:10` (or the next free number), served by
+  rivtd. Sessions that already exist keep running without X11, because
+  their shells' environment is fixed.
+- On the client, start with `rivt --connect <name> --forward-x11`, or
+  `touch ~/.config/rivt/forward-x11` to always allow it. On Linux it uses
+  your `$DISPLAY` (Xorg, or XWayland under Wayland). On macOS it needs
+  XQuartz.
+
+This gives the server full access to your display, including what you
+type in other windows, so turn it on only for servers you trust. Your X
+cookie never leaves your machine: the server needs none, and rivt adds
+your local cookie to each connection. X programs exit when the window
+that forwards them disconnects or detaches, as with ssh. Expect the speed
+of `ssh -Y` over the same network: fine for dialogs, terminals and plots,
+slow for browsers.
+
 ---
 
 ## Reference
@@ -232,6 +253,8 @@ tmux windows.
 - `~/.local/state/rivt/device_cert.pem` — self-signed cert
 - `~/.local/state/rivt/membership.log` — the verified device set
 - `~/.config/rivt/rendezvous` — rendezvous URL (one line)
+- `~/.config/rivt/serve-x11`: server: give new sessions an X11 display
+- `~/.config/rivt/forward-x11`: client: forward X11 (as `--forward-x11`)
 - `~/.config/rivt/authorized_certs.pem` — QUIC trust bundle, derived
   from the membership log (never hand-edited)
 - `$XDG_RUNTIME_DIR/rivt/daemon.sock` — local daemon socket (server)
@@ -241,6 +264,8 @@ tmux windows.
 - `RIVT_STATE_DIR`, `XDG_CONFIG_HOME` — relocate state/config
 - `RIVT_QUIC_IDLE_MS` — QUIC idle timeout (default 60000)
 - `RIVT_QUIC_DEBUG=1` — QUIC packet/event trace to stderr
+- `RIVT_SERVE_X11`, `RIVT_FORWARD_X11`: `1`/`0` override the files
+  above
 
 ### Identity
 Delete `device_key.pem` for a fresh identity (must re-pair). Delete only
