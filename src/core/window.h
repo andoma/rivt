@@ -124,6 +124,8 @@ private:
     // Asynchronous paste: the clipboard reply can arrive long after the
     // keystroke, so the target pane is re-validated before it is written to.
     void paste_into(Pane *target, bool primary);
+    void paste_text(Pane *target, const std::string &text);
+    void paste_image(Pane *target);  // clipboard image -> file -> its path
     void handle_mouse(const MouseEvent &mouse);
     void handle_resize(int w, int h);
     void start_tmux_from_pane(Pane *gateway);

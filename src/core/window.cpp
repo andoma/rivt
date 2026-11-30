@@ -1,6 +1,7 @@
 #include "core/window.h"
 #include "core/event_loop.h"
 #include "core/debug.h"
+#include "core/util.h"
 #include "tmux/tmux_client.h"
 #include "tmux/tmux_controller.h"
 #include "remote/remote_client.h"
@@ -891,19 +892,60 @@ void Window::handle_resize(int w, int h) {
     m_needs_render = true;
 }
 
+void Window::paste_text(Pane *target, const std::string &text) {
+    if (target->screen().bracketed_paste()) {
+        target->write("\033[200~");
+        target->write(text);
+        target->write("\033[201~");
+    } else {
+        target->write(text);
+    }
+    m_needs_render = true;
+}
+
 void Window::paste_into(Pane *target, bool primary) {
     if (!target) return;
-    m_platform->request_clipboard(primary, [this, target, alive = target->alive_token()]
+    m_platform->request_clipboard(primary, [this, target, primary, alive = target->alive_token()]
                                           (const std::string &text) {
-        if (text.empty() || alive.expired()) return;
-        if (target->screen().bracketed_paste()) {
-            target->write("\033[200~");
-            target->write(text);
-            target->write("\033[201~");
-        } else {
-            target->write(text);
+        if (alive.expired()) return;
+        if (!text.empty()) { paste_text(target, text); return; }
+        // No text: an image on the clipboard pastes as the path of a file
+        // holding it, on whichever machine the shell runs (screenshot ->
+        // Claude Code, an image viewer, scp...). Text always wins, so
+        // copying from a browser (text + image) is unaffected.
+        if (!primary) paste_image(target);
+    });
+}
+
+void Window::paste_image(Pane *target) {
+    // tmux panes may live anywhere (tmux -CC over ssh): no safe place.
+    if (m_tmux_controller && m_tmux_controller->is_active()) return;
+    m_platform->request_clipboard_data("image/png", false,
+            [this, target, alive = target->alive_token()](const std::string &png) {
+        if (png.empty() || alive.expired()) return;
+        if (m_remote_controller) {
+            show_toast("Uploading image (" + std::to_string(png.size() / 1024) + " KB)\u2026");
+            m_remote_controller->upload("png", png,
+                    [this, target, alive](const std::string &path, const std::string &err) {
+                if (path.empty()) {
+                    rivt::logmsg("window(%p): image paste: %s\n", (void *)this, err.c_str());
+                    show_toast("Image paste failed: " + err);
+                    return;
+                }
+                m_toast.clear();
+                m_needs_render = true;
+                if (!alive.expired()) paste_text(target, path);
+            });
+            return;
         }
-        m_needs_render = true;
+        std::string err;
+        std::string path = save_paste_file(local_paste_dir(), "png", png, err);
+        if (path.empty()) {
+            rivt::logmsg("window(%p): image paste: %s\n", (void *)this, err.c_str());
+            show_toast("Image paste failed: " + err);
+            return;
+        }
+        paste_text(target, path);
     });
 }
 

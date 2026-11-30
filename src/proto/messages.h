@@ -59,9 +59,16 @@ enum class MsgType : uint16_t {
                           //   datagram: the client's link watchdog sends
                           //   it after wake / network change to verify
                           //   the path. Old daemons ignore unknown types.
+    UploadChunk = 17,     // u32 upload_id, u8 final, str ext, raw bytes
+                          //   (rest of payload). A pasted image: chunks
+                          //   (<= UPLOAD_CHUNK) accumulate per upload_id
+                          //   until final, then the daemon saves the file
+                          //   and replies UploadDone. Only sent when
+                          //   HelloOk advertised CAP_UPLOAD.
 
     // daemon -> client
-    HelloOk = 64,        // u32 proto_version
+    HelloOk = 64,        // u32 proto_version, u32 epoch, u32 caps (CAP_*;
+                         //   absent from older daemons = 0)
     SessionList = 65,    // u32 n, n x { u32 id, str name, u32 npanes }
     SessionCreated = 66, // u32 session_id, u32 pane_id (0 = failed), str error
     AttachOk = 67,       // u32 session_id — followed per window by
@@ -78,6 +85,7 @@ enum class MsgType : uint16_t {
                          //   (cell units; 1-cell gaps are divider space)
     WindowAdded = 75,    // u32 session_id, u32 window_id
     WindowClosed = 76,   // u32 session_id, u32 window_id
+    UploadDone = 77,     // u32 upload_id, str path ("" on failure), str error
 
     // SSH agent forwarding: connections to the session's SSH_AUTH_SOCK
     // on the daemon become streams bridged to the attached client's
@@ -88,5 +96,12 @@ enum class MsgType : uint16_t {
     AgentData = 81,      // both: u32 stream_id, raw bytes
     AgentClose = 82,     // both: u32 stream_id
 };
+
+// HelloOk capability bits. Optional features ride on these instead of a
+// PROTO_VERSION bump, so mixed versions still connect.
+constexpr uint32_t CAP_UPLOAD = 1u << 0;   // UploadChunk / UploadDone
+
+constexpr size_t UPLOAD_CHUNK = 1 << 20;   // payload bytes per UploadChunk
+constexpr size_t UPLOAD_MAX = 64 << 20;    // per upload, daemon-enforced
 
 } // namespace rivt::proto

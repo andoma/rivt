@@ -12,6 +12,8 @@ SPLIT, CLOSE_PANE, NEW_WINDOW, CLOSE_WINDOW, FETCH_SCROLLBACK, UPGRADE = 8, 9, 1
 HELLO_OK, SESSION_LIST, SESSION_CREATED, ATTACH_OK = 64, 65, 66, 67
 SESSION_CLOSED, PANE_EXITED, LAYOUT = 68, 69, 74
 WINDOW_ADDED, WINDOW_CLOSED = 75, 76
+UPLOAD_CHUNK, UPLOAD_DONE = 17, 77
+CAP_UPLOAD = 1
 PANE_OUT, PANE_IN, PANE_SNAPSHOT, PANE_SCROLLBACK = 0, 1, 2, 3
 
 def fail(msg):
@@ -64,7 +66,8 @@ class Conn:
 
     def hello(self):
         self.frame(0, HELLO, struct.pack("<I", PROTO_VERSION))
-        self.expect_control(HELLO_OK)
+        p = self.expect_control(HELLO_OK)
+        self.caps = struct.unpack("<I", p[8:12])[0] if len(p) >= 12 else 0
 
     def collect_output(self, pane, needle, timeout=10):
         """Read frames until needle appears in the pane's output bytes."""
@@ -135,6 +138,26 @@ def main():
         # --- create + attach + echo roundtrip ---
         a = Conn(sock)
         a.hello()
+
+        # --- paste upload: chunked, saved privately next to the socket ---
+        assert a.caps & CAP_UPLOAD, f"daemon caps {a.caps:#x} lack CAP_UPLOAD"
+        blob = os.urandom(2500 * 1024)
+        chunk = 1 << 20
+        for off in range(0, len(blob), chunk):
+            final = off + chunk >= len(blob)
+            a.frame(0, UPLOAD_CHUNK, struct.pack("<IB", 7, final) + enc_str("PNG")
+                    + blob[off:off + chunk])
+        p = a.expect_control(UPLOAD_DONE)
+        uid, plen = struct.unpack("<II", p[:8])
+        path = p[8:8 + plen].decode()
+        assert uid == 7 and path, f"upload failed: {p!r}"
+        assert os.path.dirname(path) == os.path.join(tmp, "paste"), path
+        assert path.endswith(".png"), path
+        with open(path, "rb") as f:
+            assert f.read() == blob, "uploaded bytes differ"
+        assert os.stat(path).st_mode & 0o777 == 0o600
+        assert os.stat(os.path.dirname(path)).st_mode & 0o777 == 0o700
+        print(f"upload ok: {len(blob)} bytes in 3 chunks -> {path}")
         a.frame(0, CREATE, enc_str("t1") + enc_str("") + struct.pack("<HH", 80, 24))
         p = a.expect_control(SESSION_CREATED)
         sid, pane = struct.unpack("<II", p[:8])

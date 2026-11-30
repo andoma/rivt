@@ -90,6 +90,11 @@ public:
     // Sends input tagged with a per-pane sequence number; returns it.
     // PANE_ACK confirms the daemon's output reflects input through seq.
     uint32_t send_input(uint32_t pane_id, const char *data, size_t len);
+    // Upload a file (pasted image) to the daemon, chunked; returns the
+    // upload id that on_upload_done reports. Requires CAP_UPLOAD.
+    uint32_t upload_file(const std::string &ext, const std::string &data);
+    // Capability bits from the daemon's HelloOk (proto::CAP_*).
+    uint32_t daemon_caps() const { return m_daemon_caps; }
 
     // Events. on_disconnect may be invoked from inside the read
     // callback; receivers must defer destruction of this object
@@ -109,6 +114,8 @@ public:
     std::function<void(uint32_t pane_id, uint32_t seq, bool echo_off)> on_pane_ack;
     std::function<void(uint32_t sid)> on_session_closed;
     std::function<void(const std::string &)> on_error;
+    std::function<void(uint32_t id, const std::string &path,
+                       const std::string &error)> on_upload_done;
     std::function<void()> on_disconnect;
     // Fired when the connection status changes (adopted, reconnecting).
     std::function<void()> on_status;
@@ -197,6 +204,8 @@ private:
     // through, per pane — anchored by PANE_RESUME, advanced by PANE_OUT.
     // Survives close() deliberately; invalidated on daemon-epoch change.
     std::unordered_map<uint32_t, uint64_t> m_pane_off;
+    uint32_t m_daemon_caps = 0;
+    uint32_t m_next_upload = 1;
     uint32_t m_daemon_epoch = 0;
     size_t m_out_off = 0;
     bool m_write_armed = false;

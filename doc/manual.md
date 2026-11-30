@@ -212,6 +212,17 @@ Applies to any rivt window, local or connected to a server:
 | Ctrl+Shift+C / V | copy / paste |
 | Ctrl+Shift + / − / 0 | font size up / down / reset |
 
+**Pasting images.** When the clipboard holds an image and no text,
+paste saves the image to a file and pastes the file's path instead. In a
+window connected to a server, the file is created *on the server*
+(`paste/` next to the daemon socket, e.g. `/run/rivt-<uid>/paste/`), so
+programs there can open it: paste a screenshot into Claude Code running
+on the server and it attaches the image. In a local window the file goes
+to `$TMPDIR/rivt-paste` (macOS) or `$XDG_RUNTIME_DIR/rivt/paste` (Linux).
+Files are private to you and deleted after a day. Needs a rivtd that
+supports uploads; an older one shows a notice instead. Not available in
+tmux windows.
+
 ---
 
 ## Reference

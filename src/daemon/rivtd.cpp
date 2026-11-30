@@ -10,6 +10,7 @@
 #include "core/event_loop.h"
 #include "core/layout.h"
 #include "core/pane.h"
+#include "core/util.h"
 #include "net/identity.h"
 #include "net/quic_engine.h"
 #include "net/membership.h"
@@ -73,6 +74,10 @@ struct Client {
     bool hello = false;
     bool dead = false;
     bool write_armed = false;
+    // In-flight UploadChunk reassembly, by client-chosen upload id.
+    // failed: over UPLOAD_MAX, already answered; later chunks dropped.
+    struct Upload { std::string data; bool failed = false; };
+    std::unordered_map<uint32_t, Upload> uploads;
 };
 
 // One window = one tab client-side. Layout is per window, in cell units
@@ -707,6 +712,7 @@ private:
             // within one daemon lifetime; a client that reconnects to a
             // restarted daemon must snapshot, never resume.
             w.u32(m_epoch);
+            w.u32(proto::CAP_UPLOAD);
             send_control(c, MsgType::HelloOk, w);
             return;
         }
@@ -913,6 +919,34 @@ private:
             agent_stream_flush(it->second);
             break;
         }
+        case MsgType::UploadChunk: {
+            uint32_t id = r.u32();
+            bool final = r.u8() != 0;
+            std::string ext = r.str();
+            if (!r.ok) return;
+            size_t n = r.remaining();
+            auto &up = c->uploads[id];
+            if (!up.failed) {
+                if (up.data.size() + n > proto::UPLOAD_MAX) {
+                    up.failed = true;
+                    up.data.clear();
+                    up.data.shrink_to_fit();
+                    send_upload_done(c, id, "", "upload too large");
+                } else {
+                    up.data.append((const char *)data + (len - n), n);
+                }
+            }
+            if (!final) break;
+            if (!up.failed) {
+                std::string err;
+                std::string path = save_paste_file(paste_dir(), ext, up.data, err);
+                if (path.empty())
+                    rivt::logmsg("rivtd: paste upload failed: %s\n", err.c_str());
+                send_upload_done(c, id, path, err);
+            }
+            c->uploads.erase(id);
+            break;
+        }
         case MsgType::AgentClose: {
             uint32_t id = r.u32();
             if (!r.ok) return;
@@ -936,6 +970,23 @@ private:
         it->second.in_seq = seq;
         it->second.in_client = c;
         it->second.pane->write((const char *)data + 4, len - 4);
+    }
+
+    void send_upload_done(Client *c, uint32_t id, const std::string &path,
+                          const std::string &err) {
+        proto::Writer w;
+        w.u32(id);
+        w.str(path);
+        w.str(err);
+        send_control(c, MsgType::UploadDone, w);
+    }
+
+    // Pasted files live next to the control socket: per-uid, private,
+    // and on tmpfs (/run) for system and user units alike.
+    std::string paste_dir() const {
+        auto slash = m_path.rfind('/');
+        std::string dir = slash == std::string::npos ? "." : m_path.substr(0, slash);
+        return dir + "/paste";
     }
 
     void send_error(Client *c, const char *msg) {

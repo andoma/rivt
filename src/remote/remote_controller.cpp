@@ -3,6 +3,7 @@
 #include "core/pane.h"
 #include "core/tab_manager.h"
 #include "core/window.h"
+#include "proto/messages.h"
 #include "proto/snapshot.h"
 #include <algorithm>
 
@@ -67,6 +68,11 @@ RemoteController::RemoteController(RemoteClient &client, Window &window, TabMana
         } else {
             m_client.attach(list.back().id);
         }
+    };
+
+    m_client.on_upload_done = [this](uint32_t id, const std::string &path,
+                                     const std::string &err) {
+        finish_upload(id, path, path.empty() && err.empty() ? "upload failed" : err);
     };
 
     m_client.on_session_created = [this](uint32_t sid, uint32_t pane, const std::string &err) {
@@ -250,6 +256,37 @@ RemoteController::~RemoteController() {
     if (m_status_timer >= 0) m_client.loop().remove_timer(m_status_timer);
     if (m_reconnect_timer >= 0) m_client.loop().remove_timer(m_reconnect_timer);
     if (m_resize_timer >= 0) m_client.loop().remove_timer(m_resize_timer);
+    for (auto &[id, up] : m_uploads)
+        if (up.timer >= 0) m_client.loop().remove_timer(up.timer);
+}
+
+void RemoteController::upload(const std::string &ext, const std::string &data,
+                              UploadCallback cb) {
+    if (!m_active) { cb("", "not connected"); return; }
+    if (!(m_client.daemon_caps() & proto::CAP_UPLOAD)) {
+        cb("", "the rivtd on this server is too old for image paste; upgrade it");
+        return;
+    }
+    if (data.size() > proto::UPLOAD_MAX) { cb("", "image too large"); return; }
+    uint32_t id = m_client.upload_file(ext, data);
+    // Generous: a few MB through a TURN relay on a weak link.
+    int ms = 30000 + (int)(data.size() / 1024);  // + ~1 s per MB
+    int timer = m_client.loop().add_timer(ms, [this, id]() {
+        auto it = m_uploads.find(id);
+        if (it != m_uploads.end()) it->second.timer = -1;  // one-shot, already gone
+        finish_upload(id, "", "timed out uploading to the server");
+    }, false);
+    m_uploads[id] = {std::move(cb), timer};
+}
+
+void RemoteController::finish_upload(uint32_t id, const std::string &path,
+                                     const std::string &err) {
+    auto it = m_uploads.find(id);
+    if (it == m_uploads.end()) return;
+    PendingUpload up = std::move(it->second);
+    m_uploads.erase(it);
+    if (up.timer >= 0) m_client.loop().remove_timer(up.timer);
+    if (up.cb) up.cb(path, err);
 }
 
 void RemoteController::initialize(int cols, int rows, int cell_w, int cell_h,

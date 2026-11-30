@@ -1,4 +1,5 @@
 #include "remote/remote_client.h"
+#include <algorithm>
 #include "core/debug.h"
 #include "proto/frame.h"
 #include "proto/messages.h"
@@ -652,6 +653,7 @@ void RemoteClient::dispatch_control(uint16_t type, const uint8_t *data, size_t l
     case MsgType::HelloOk: {
         uint32_t ver = r.u32();
         uint32_t epoch = r.remaining() >= 4 ? r.u32() : 0;
+        m_daemon_caps = r.remaining() >= 4 ? r.u32() : 0;
         if (epoch != m_daemon_epoch) {
             // Different daemon lifetime: our pane offsets are meaningless.
             m_pane_off.clear();
@@ -684,6 +686,12 @@ void RemoteClient::dispatch_control(uint16_t type, const uint8_t *data, size_t l
         uint32_t sid = r.u32(), pane = r.u32();
         std::string err = r.str();
         if (r.ok && on_session_created) on_session_created(sid, pane, err);
+        break;
+    }
+    case MsgType::UploadDone: {
+        uint32_t id = r.u32();
+        std::string path = r.str(), err = r.str();
+        if (r.ok && on_upload_done) on_upload_done(id, path, err);
         break;
     }
     case MsgType::AttachOk: {
@@ -913,6 +921,22 @@ void RemoteClient::resize_pane(uint32_t pane_id, int dx, int dy) {
     w.i32(dx);
     w.i32(dy);
     send_control((uint16_t)MsgType::ResizePane, w);
+}
+
+uint32_t RemoteClient::upload_file(const std::string &ext, const std::string &data) {
+    uint32_t id = m_next_upload++;
+    size_t off = 0;
+    do {
+        size_t n = std::min(proto::UPLOAD_CHUNK, data.size() - off);
+        proto::Writer w;
+        w.u32(id);
+        w.u8(off + n >= data.size() ? 1 : 0);
+        w.str(ext);
+        w.bytes(data.data() + off, n);
+        send_control((uint16_t)MsgType::UploadChunk, w);
+        off += n;
+    } while (off < data.size());
+    return id;
 }
 
 void RemoteClient::hello() {

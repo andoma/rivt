@@ -42,6 +42,13 @@ public:
     // created with target_sid 0. Set before initialize().
     void set_target_name(const std::string &name) { m_target_name = name; }
 
+    // Upload pasted data to the daemon; cb(path, "") with the file's
+    // server-side path, or cb("", error). Fails at once when not attached
+    // or the daemon predates CAP_UPLOAD, and after a timeout if no reply.
+    using UploadCallback = std::function<void(const std::string &path,
+                                              const std::string &error)>;
+    void upload(const std::string &ext, const std::string &data, UploadCallback cb);
+
     // Called by Window on a clean close (close button, quit).
     void notify_window_closing();
 
@@ -102,6 +109,9 @@ private:
     bool m_kill_on_close = false;
     uint32_t m_target_sid = 0;
     std::string m_target_name;
+    struct PendingUpload { UploadCallback cb; int timer = -1; };
+    std::unordered_map<uint32_t, PendingUpload> m_uploads;
+    void finish_upload(uint32_t id, const std::string &path, const std::string &err);
     uint32_t m_session_id = 0;
     std::unordered_map<uint32_t, Tab *> m_windows;     // wid -> tab
     std::unordered_map<uint32_t, PaneEntry> m_pane_map;
