@@ -84,6 +84,9 @@ private:
     xcb_atom_t m_atom_wm_protocols = 0;
     xcb_atom_t m_atom_wm_delete = 0;
     xcb_atom_t m_atom_image_png = 0;
+    xcb_atom_t m_atom_text = 0;          // TEXT
+    xcb_atom_t m_atom_text_plain = 0;    // text/plain
+    xcb_atom_t m_atom_text_plain_utf8 = 0;  // text/plain;charset=utf-8
     xcb_atom_t m_atom_incr = 0;
     std::string m_clipboard_text;
     std::string m_primary_text;
@@ -112,6 +115,9 @@ private:
     // Reads m_atom_rivt_sel in full without deleting it. Returns false if
     // the property is gone.
     bool read_paste_property(std::string &out, xcb_atom_t &type);
+    // Does a reply of this type answer a request for target? Some owners
+    // (xclip -t image/png) answer every request with their one format.
+    bool paste_type_ok(xcb_atom_t target, xcb_atom_t type) const;
 
     // Typed clipboard storage
     struct ClipboardEntry {
