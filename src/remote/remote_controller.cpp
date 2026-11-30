@@ -25,6 +25,13 @@ RemoteController::RemoteController(RemoteClient &client, Window &window, TabMana
 
     m_client.on_session_list = [this](const std::vector<RemoteSessionInfo> &list) {
         if (m_resyncing) {
+            // We are attached: learn the session's name for the title.
+            for (const auto &s : list)
+                if (s.id == m_session_id && s.name != m_session_label) {
+                    set_session_label(s.name);
+                    refresh_status();
+                    break;
+                }
             // Attach barrier (see on_attach_ok): every live window has
             // been announced. Local tabs not re-announced were closed
             // daemon-side while we were away.

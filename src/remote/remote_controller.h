@@ -45,8 +45,13 @@ public:
     // Called by Window on a clean close (close button, quit).
     void notify_window_closing();
 
-    // Display name of the peer, for the window-title status.
-    void set_peer_name(const std::string &name) { m_peer_name = name; }
+    // Display name of the peer (device), for the window-title status.
+    void set_peer_name(const std::string &host) { m_peer_host = host; update_peer_name(); }
+    // Session shown after the device ("host / session"). Set up front when
+    // the name is known; otherwise filled in from the session list after
+    // attach (the daemon names unnamed sessions session-<id>).
+    void set_session_label(const std::string &s) { m_session_label = s; update_peer_name(); }
+    // The composed "host" or "host / session" label.
     const std::string &peer_name() const { return m_peer_name; }
     void handle_resize(int cols, int rows, int cell_w, int cell_h,
                        int content_x, int content_y);
@@ -123,7 +128,13 @@ private:
     bool m_asleep = false;  // sticky until a real Wake event
     int m_reconnect_timer = -1;
     int m_reconnect_attempts = 0;
-    std::string m_peer_name;
+    std::string m_peer_host;
+    std::string m_session_label;
+    std::string m_peer_name;  // composed from the two above
+    void update_peer_name() {
+        m_peer_name = m_session_label.empty() ? m_peer_host
+                                              : m_peer_host + " / " + m_session_label;
+    }
     std::string m_last_suffix;
     int m_status_timer = -1;
 

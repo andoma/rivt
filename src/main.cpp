@@ -165,8 +165,14 @@ int main(int argc, char *argv[]) {
     std::function<void()> new_window_action;
     std::vector<pid_t> spawned_windows;  // Linux: child rivt processes to reap
     // Connect to a named box: (target, session name, fresh session).
-    std::function<bool(const std::string &, const std::string &, bool)> open_remote;
-    std::vector<std::string> pending_connect;  // picker selections, opened at loop top
+    std::function<bool(const std::string &, const std::string &, bool, uint32_t)> open_remote;
+    // Picker selections, opened at loop top.
+    struct PendingConnect { std::string target, session; bool fresh; uint32_t session_id; };
+    std::vector<PendingConnect> pending_connect;
+    // Picker "list this device's sessions" requests, resolved at loop top
+    // (the directory lookup blocks). Window pointers are re-checked against
+    // `windows` before use: the picker may have closed meanwhile.
+    std::vector<std::pair<Window *, std::string>> pending_query;
 
     create_tmux_window = [&](Pane *gateway) {
         auto win = std::make_unique<Window>(base_config, loop);
@@ -207,12 +213,11 @@ int main(int argc, char *argv[]) {
         windows.push_back(std::move(win));
     };
 
-    // Connect to a device by name (directory lookup) or host[:port].
-    // Returns false if it couldn't be set up.
-    open_remote = [&](const std::string &target, const std::string &session,
-                      bool fresh) -> bool {
-        std::vector<rivt::net::Candidate> candidates;
-        std::string sig_id;
+    // Turn a device name (directory lookup) or host[:port] into dial
+    // candidates. Blocking; call from the top of the main loop only.
+    auto resolve_target = [&](const std::string &target,
+                              std::vector<rivt::net::Candidate> &candidates,
+                              std::string &sig_id) -> bool {
         if (target.find('.') == std::string::npos && target.find(':') == std::string::npos) {
             std::string url = rivt::net::rendezvous_url();
             if (url.empty()) {
@@ -239,14 +244,27 @@ int main(int argc, char *argv[]) {
             if (c != std::string::npos) { port = (uint16_t)atoi(target.c_str() + c + 1); host = target.substr(0, c); }
             candidates.push_back({host, port, "direct"});
         }
+        return true;
+    };
+
+    // Connect to a device by name (directory lookup) or host[:port].
+    // Returns false if it couldn't be set up.
+    open_remote = [&](const std::string &target, const std::string &session,
+                      bool fresh, uint32_t session_id) -> bool {
+        std::vector<rivt::net::Candidate> candidates;
+        std::string sig_id;
+        if (!resolve_target(target, candidates, sig_id)) return false;
         auto win = std::make_unique<Window>(base_config, loop);
         if (!win->init_remote_quic(target, candidates, sig_id, rivt::net::rendezvous_url(),
-                                   session, fresh))
+                                   session, fresh, session_id))
             return false;
         Window *raw = win.get();
         loop.add_fd(raw->event_fd(), [raw](uint32_t) { raw->platform()->process_events(); });
         raw->on_new_window = new_window_action;
-        raw->on_pick_remote = [&](const std::string &n) { pending_connect.push_back(n); };
+        raw->on_pick_remote = [&](const std::string &n, const std::string &session,
+                                  bool fresh, uint32_t sid) {
+            pending_connect.push_back({n, session, fresh, sid});
+        };
         raw->on_close = [](Window *w) { w->mark_closing(); };
         windows.push_back(std::move(win));
         return true;
@@ -256,9 +274,15 @@ int main(int argc, char *argv[]) {
         auto win = std::make_unique<Window>(base_config, loop);
         if (!win->init_picker(rivt::net::rendezvous_url())) return;
         Window *raw = win.get();
+        raw->on_pick_query = [&, raw](const std::string &n) {
+            pending_query.emplace_back(raw, n);
+        };
         loop.add_fd(raw->event_fd(), [raw](uint32_t) { raw->platform()->process_events(); });
         raw->on_new_window = new_window_action;
-        raw->on_pick_remote = [&](const std::string &n) { pending_connect.push_back(n); };
+        raw->on_pick_remote = [&](const std::string &n, const std::string &session,
+                                  bool fresh, uint32_t sid) {
+            pending_connect.push_back({n, session, fresh, sid});
+        };
         raw->on_close = [](Window *w) { w->mark_closing(); };
         windows.push_back(std::move(win));
     };
@@ -306,7 +330,7 @@ int main(int argc, char *argv[]) {
 #endif
 
     if (!connect_host.empty()) {
-        if (!open_remote(connect_host, connect_session, connect_new)) return 1;
+        if (!open_remote(connect_host, connect_session, connect_new, 0)) return 1;
     } else if (pick) {
         create_picker_window();
         if (windows.empty()) return 1;
@@ -352,9 +376,28 @@ int main(int argc, char *argv[]) {
         // sensitive hole-punch, both of which misbehave when run reentrantly
         // from inside an fd callback. This is the same context --connect uses.
         if (!pending_connect.empty()) {
-            std::vector<std::string> todo;
+            std::vector<PendingConnect> todo;
             todo.swap(pending_connect);
-            for (const auto &name : todo) open_remote(name, "", false);
+            for (const auto &p : todo)
+                open_remote(p.target, p.session, p.fresh, p.session_id);
+        }
+        // Session lists for the picker: resolve here (blocking lookup), then
+        // the window dials on the event loop without blocking it.
+        if (!pending_query.empty()) {
+            auto todo = std::move(pending_query);
+            pending_query.clear();
+            for (auto &[w, name] : todo) {
+                bool alive = std::any_of(windows.begin(), windows.end(),
+                                         [&](const auto &u) { return u.get() == w; });
+                if (!alive) continue;
+                std::vector<rivt::net::Candidate> candidates;
+                std::string sig_id;
+                if (resolve_target(name, candidates, sig_id))
+                    w->picker_query_sessions(name, candidates, sig_id,
+                                             rivt::net::rendezvous_url());
+                else
+                    w->picker_query_failed(name, "not found");
+            }
         }
 
         bool any_render = false;
