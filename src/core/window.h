@@ -4,6 +4,7 @@
 #include "core/input_encoder.h"
 #include "render/renderer.h"
 #include "net/rendezvous.h"
+#include "remote/remote_client.h"
 #include "platform/platform.h"
 #include <chrono>
 #include <functional>
@@ -32,15 +33,20 @@ public:
                      bool kill_on_close);
     // Daemon on another machine over QUIC (candidate addresses race,
     // first handshake wins). Attaches to the newest session there,
-    // creating one if none exist.
+    // creating one if none exist; with session set, to the session of
+    // that name (created if missing); with fresh, to a new session.
     bool init_remote_quic(const std::string &display_name,
                           const std::vector<net::Candidate> &candidates,
                           const std::string &peer_sig_id = "",
-                          const std::string &rendezvous = "");
+                          const std::string &rendezvous = "",
+                          const std::string &session = "",
+                          bool fresh = false, uint32_t session_id = 0);
     // Attach a remote session into this (already-initialized) window.
     bool attach_remote(const std::string &display_name,
                        const std::vector<net::Candidate> &candidates,
-                       const std::string &peer_sig_id, const std::string &rendezvous);
+                       const std::string &peer_sig_id, const std::string &rendezvous,
+                       const std::string &session = "", bool fresh = false,
+                       uint32_t session_id = 0);
     // A window that opens showing the device picker (Ctrl-Shift-N).
     bool init_picker(const std::string &rendezvous);
     void render_if_needed();
@@ -88,7 +94,22 @@ public:
 
     std::function<void()> on_new_window;
     // Picker chose a remote device by name (host to `rivt --connect`).
-    std::function<void(const std::string &)> on_pick_remote;
+    // session/fresh/session_id pick what to attach to: all empty = the
+    // newest session; session_id = that exact session (session is its
+    // name, for the title); fresh = a new session.
+    std::function<void(const std::string &device, const std::string &session,
+                       bool fresh, uint32_t session_id)> on_pick_remote;
+    // Picker expanded a device: the host resolves it (blocking directory
+    // lookup, so not from inside a key callback) and calls
+    // picker_query_sessions().
+    std::function<void(const std::string &device)> on_pick_query;
+    // Start listing a device's sessions over a short-lived connection.
+    void picker_query_sessions(const std::string &device,
+                               const std::vector<net::Candidate> &candidates,
+                               const std::string &peer_sig_id,
+                               const std::string &rendezvous);
+    // Resolving the device failed (not in the directory).
+    void picker_query_failed(const std::string &device, const std::string &why);
     std::function<void(Pane *gateway)> on_new_tmux_window;
     std::function<void(Window *)> on_close;
 
@@ -103,6 +124,8 @@ private:
     // Asynchronous paste: the clipboard reply can arrive long after the
     // keystroke, so the target pane is re-validated before it is written to.
     void paste_into(Pane *target, bool primary);
+    void paste_text(Pane *target, const std::string &text);
+    void paste_image(Pane *target);  // clipboard image -> file -> its path
     void handle_mouse(const MouseEvent &mouse);
     void handle_resize(int w, int h);
     void start_tmux_from_pane(Pane *gateway);
@@ -137,7 +160,29 @@ private:
     Pane *m_tmux_gateway_pane = nullptr;  // pane whose PTY carries tmux traffic
 
     // Attach picker state (a synthetic pane painted with a menu).
-    struct PickEntry { std::string label; bool is_local; std::string name; };
+    enum class PickKind { Local, Device, Session, NewSession, Info };
+    struct PickEntry {
+        std::string label;
+        PickKind kind;
+        std::string name;        // device name (all kinds but Local)
+        uint32_t session_id = 0; // Session rows
+        std::string session_name = {};  // Session rows (for the window title)
+    };
+    // Session list of the expanded device, fetched lazily.
+    enum class SessState { Idle, Loading, Ready, Failed };
+    std::string m_pick_expanded;          // device whose sessions are shown
+    SessState m_sess_state = SessState::Idle;
+    std::string m_sess_error;
+    std::vector<RemoteSessionInfo> m_sess_list;
+    std::unique_ptr<RemoteClient> m_sess_client;
+    // "+ new session" asks for a name before connecting.
+    bool m_pick_naming = false;
+    std::string m_pick_name;
+    std::string m_pick_name_dev;
+    bool pick_selectable(int i) const;
+    void picker_move(int dir);
+    void picker_expand();
+    void picker_collapse();
     bool m_picker_active = false;
     Pane *m_picker_pane = nullptr;
     std::string m_picker_rendezvous;

@@ -88,6 +88,9 @@ bool X11Backend::create_window(int width, int height, const std::string &title) 
     m_atom_wm_protocols = intern_atom("WM_PROTOCOLS");
     m_atom_wm_delete = intern_atom("WM_DELETE_WINDOW");
     m_atom_image_png = intern_atom("image/png");
+    m_atom_text = intern_atom("TEXT");
+    m_atom_text_plain = intern_atom("text/plain");
+    m_atom_text_plain_utf8 = intern_atom("text/plain;charset=utf-8");
     m_atom_incr = intern_atom("INCR");
 
     // Register for WM_DELETE_WINDOW
@@ -745,6 +748,13 @@ void X11Backend::handle_selection_notify(xcb_selection_notify_event_t *sn) {
         return;
     }
 
+    if (type != m_atom_incr && !paste_type_ok(m_pastes.front().target, type)) {
+        xcb_delete_property(m_conn, m_window, m_atom_rivt_sel);
+        xcb_flush(m_conn);
+        finish_front_paste({});
+        return;
+    }
+
     if (type == m_atom_incr) {
         // Value is too big for one property: the owner streams it as a
         // series of PropertyNotify chunks, each acknowledged by deleting
@@ -761,6 +771,13 @@ void X11Backend::handle_selection_notify(xcb_selection_notify_event_t *sn) {
     xcb_delete_property(m_conn, m_window, m_atom_rivt_sel);
     xcb_flush(m_conn);
     finish_front_paste(std::move(data));
+}
+
+bool X11Backend::paste_type_ok(xcb_atom_t target, xcb_atom_t type) const {
+    if (target == m_atom_utf8_string)
+        return type == m_atom_utf8_string || type == XCB_ATOM_STRING || type == m_atom_text ||
+               type == m_atom_text_plain || type == m_atom_text_plain_utf8;
+    return type == target;
 }
 
 void X11Backend::handle_property_notify(xcb_property_notify_event_t *pn) {
@@ -783,6 +800,10 @@ void X11Backend::handle_property_notify(xcb_property_notify_event_t *pn) {
     }
 
     PendingPaste &p = m_pastes.front();
+    if (!paste_type_ok(p.target, type)) {
+        finish_front_paste({});
+        return;
+    }
     p.data += chunk;
     p.deadline = std::chrono::steady_clock::now() + kPasteTimeout;
 }

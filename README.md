@@ -19,16 +19,24 @@ Dependencies (install via your package manager):
 
 ```
 freetype2 harfbuzz fontconfig
-xcb xcb-keysyms xcb-icccm xkbcommon xkbcommon-x11 x11-xcb x11
-egl glesv2
+xcb xcb-keysyms xcb-icccm xcb-xkb xkbcommon xkbcommon-x11 x11-xcb x11
+egl glesv2 gl
+openssl
 ```
+
+The QUIC remote transport (`RIVT_QUIC`, on by default) downloads pinned
+picoquic and picotls from GitHub at configure time, so the first configure
+needs git and network access. Pass `-DRIVT_QUIC=OFF` to build without it.
+
+If freetype2 is not found, only the `rivtd` daemon is built. Pass
+`-DRIVT_UI=ON` to make a missing UI dependency a configure error instead.
 
 On Ubuntu/Debian:
 
 ```bash
-sudo apt install build-essential cmake ninja-build \
-  libfreetype-dev libharfbuzz-dev libfontconfig-dev \
-  libxcb1-dev libxcb-keysyms1-dev libxcb-icccm4-dev \
+sudo apt install build-essential cmake ninja-build pkg-config git \
+  libssl-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+  libxcb1-dev libxcb-keysyms1-dev libxcb-icccm4-dev libxcb-xkb-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libx11-dev \
   libegl-dev libgles2-mesa-dev libgl-dev
 ```
@@ -72,6 +80,31 @@ Connect to a tmux session:
 ```bash
 rivt tmux -CC new -A -s main
 ```
+
+## Remote sessions
+
+`rivtd` is a session daemon for Linux machines you connect into. It owns
+the shells, so sessions survive disconnects, sleep and network changes;
+`rivt --connect <name>` attaches to them from another machine, with no SSH
+or VPN. Devices find and trust each other through a small rendezvous
+service you host (`spike/rendezvous/`) and pairing codes.
+
+In short, once the rendezvous is deployed:
+
+```bash
+# on the server
+rivtd join <code>        # code from `rivt pair` / `rivtd pair` on a member
+rivtd install            # systemd --user service, listens on udp/7433
+
+# on the client
+rivt join <code>
+rivt --connect <server-name>
+rivt --connect <server-name> --session <task>   # one named session per window
+```
+
+The first device founds the set with `rivt join` or `rivtd join` and no
+code. See [doc/manual.md](doc/manual.md) for the full setup, including
+keeping the daemon running after logout, upgrades and limitations.
 
 ## License
 

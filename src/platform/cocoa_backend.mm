@@ -273,6 +273,9 @@ struct CocoaBackend::Impl {
     CFAbsoluteTime last_sw_update = 0;
     std::string clipboard_typed_data;
     std::string clipboard_typed_mime;
+    // Pasteboard changeCount right after we stashed typed data; the stash
+    // is only valid while it still matches (nobody else has copied since).
+    NSInteger clipboard_typed_change = -1;
 };
 
 } // namespace rivt
@@ -1003,14 +1006,32 @@ void CocoaBackend::set_clipboard_data(const std::string &data,
         NSData *d = [NSData dataWithBytes:data.data() length:data.size()];
         [pb setData:d forType:uti];
     }
+    m_impl->clipboard_typed_change = [pb changeCount];
 }
 
 std::string CocoaBackend::get_clipboard_data(const std::string &mime_type,
                                              bool primary) {
     if (mime_type.empty() || mime_type == "text/plain")
         return get_clipboard(primary);
-    if (m_impl->clipboard_typed_mime == mime_type)
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    // rivt itself owns the clipboard: hand back what it stashed.
+    if (m_impl->clipboard_typed_mime == mime_type &&
+        m_impl->clipboard_typed_change == [pb changeCount])
         return m_impl->clipboard_typed_data;
+    if (mime_type == "image/png") {
+        // Screenshots (Cmd+Ctrl+Shift+4) are PNG; some apps copy TIFF only.
+        NSData *png = [pb dataForType:NSPasteboardTypePNG];
+        if (!png) {
+            NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+            if (tiff) {
+                NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+                png = [rep representationUsingType:NSBitmapImageFileTypePNG
+                                        properties:@{}];
+            }
+        }
+        if (png && png.length)
+            return std::string((const char *)png.bytes, png.length);
+    }
     return {};
 }
 

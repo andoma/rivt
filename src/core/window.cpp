@@ -1,6 +1,7 @@
 #include "core/window.h"
 #include "core/event_loop.h"
 #include "core/debug.h"
+#include "core/util.h"
 #include "tmux/tmux_client.h"
 #include "tmux/tmux_controller.h"
 #include "remote/remote_client.h"
@@ -404,10 +405,13 @@ void Window::mark_closing(const char *reason) {
 bool Window::init_remote_quic(const std::string &display_name,
                               const std::vector<net::Candidate> &candidates,
                               const std::string &peer_sig_id,
-                              const std::string &rendezvous) {
+                              const std::string &rendezvous,
+                              const std::string &session, bool fresh,
+                              uint32_t session_id) {
     m_platform = Platform::create();
     if (!m_platform) return false;
-    std::string title = "rivt [" + display_name + "]";
+    std::string title = "rivt [" + display_name +
+                        (session.empty() ? "" : " / " + session) + "]";
     if (!m_platform->create_window(m_win_w, m_win_h, title.c_str())) return false;
     if (!m_platform->create_gl_context()) return false;
     if (!m_renderer.init(m_config, m_platform->get_dpi_scale() * 96.0f)) return false;
@@ -427,7 +431,9 @@ bool Window::init_remote_quic(const std::string &display_name,
     m_platform->resize_window(m_win_w, m_win_h);
     m_renderer.set_viewport(m_win_w, m_win_h);
 
-    if (!attach_remote(display_name, candidates, peer_sig_id, rendezvous)) return false;
+    if (!attach_remote(display_name, candidates, peer_sig_id, rendezvous, session, fresh,
+                       session_id))
+        return false;
 
     m_platform->show_window();
     setup_callbacks();
@@ -436,7 +442,9 @@ bool Window::init_remote_quic(const std::string &display_name,
 
 bool Window::attach_remote(const std::string &display_name,
                            const std::vector<net::Candidate> &candidates,
-                           const std::string &peer_sig_id, const std::string &rendezvous) {
+                           const std::string &peer_sig_id, const std::string &rendezvous,
+                           const std::string &session, bool fresh,
+                           uint32_t session_id) {
     m_remote_client = std::make_unique<RemoteClient>(m_loop);
     RemoteEndpoint ep;
     ep.candidates = candidates;
@@ -448,15 +456,21 @@ bool Window::attach_remote(const std::string &display_name,
     }
     m_remote_controller = std::make_unique<RemoteController>(*m_remote_client, *this, *m_tabs);
     m_remote_controller->set_peer_name(display_name);
+    m_remote_controller->set_session_label(session);
+    m_remote_controller->set_target_name(session);
     m_remote_controller->on_exit = [this]() {
         request_close("remote session ended");
     };
+    uint32_t target = fresh ? 0
+                    : session_id ? session_id
+                    : session.empty() ? RemoteController::ATTACH_NEWEST
+                                      : RemoteController::ATTACH_NAMED;
     const auto &m = m_renderer.metrics();
     int bar_h = tab_bar_height();
     int cols = m.cell_width > 0 ? m_win_w / m.cell_width : 80;
     int rows = m.cell_height > 0 ? (m_win_h - bar_h - kBottomPad) / m.cell_height : 24;
     m_remote_controller->initialize(cols, rows, m.cell_width, m.cell_height, 0, bar_h,
-                                    RemoteController::ATTACH_NEWEST, /*kill_on_close=*/false);
+                                    target, /*kill_on_close=*/false);
     return true;
 }
 
@@ -504,29 +518,81 @@ void Window::picker_rebuild() {
         if (m_pick_filter.empty()) return true;
         return n.find(m_pick_filter) != std::string::npos;
     };
+    // The expanded device vanished from the roster or the filter: forget it.
+    if (!m_pick_expanded.empty() &&
+        std::none_of(m_roster.begin(), m_roster.end(), [&](const net::RosterDevice &d) {
+            return d.name == m_pick_expanded && matches(d.name); })) {
+        m_sess_client.reset();
+        m_pick_expanded.clear();
+        m_sess_state = SessState::Idle;
+        m_sess_list.clear();
+        m_sess_error.clear();
+    }
     if (matches("local terminal") || m_pick_filter.empty())
-        m_pick_entries.push_back({"local terminal", true, ""});
-    for (const auto &d : m_roster)
-        if (matches(d.name)) m_pick_entries.push_back({d.name, false, d.name});
+        m_pick_entries.push_back({"local terminal", PickKind::Local, ""});
+    for (const auto &d : m_roster) {
+        if (!matches(d.name)) continue;
+        m_pick_entries.push_back({d.name, PickKind::Device, d.name});
+        if (d.name != m_pick_expanded) continue;
+        switch (m_sess_state) {
+        case SessState::Idle: break;
+        case SessState::Loading:
+            m_pick_entries.push_back({"connecting...", PickKind::Info, d.name});
+            break;
+        case SessState::Failed:
+            m_pick_entries.push_back({m_sess_error, PickKind::Info, d.name});
+            break;
+        case SessState::Ready:
+            for (const auto &se : m_sess_list) {
+                std::string l = se.name + "   " + std::to_string(se.npanes) +
+                                (se.npanes == 1 ? " pane" : " panes");
+                m_pick_entries.push_back({l, PickKind::Session, d.name, se.id, se.name});
+            }
+            m_pick_entries.push_back({"+ new session", PickKind::NewSession, d.name});
+            break;
+        }
+    }
     if (m_pick_sel >= (int)m_pick_entries.size()) m_pick_sel = (int)m_pick_entries.size() - 1;
     if (m_pick_sel < 0) m_pick_sel = 0;
 }
 
 void Window::picker_paint() {
     if (!m_picker_pane) return;
+    if (m_pick_naming) {
+        // Name prompt for "+ new session": a reverse-video blank is the cursor.
+        std::string o = "\033[2J\033[H\r\n";
+        o += "  \033[1mrivt\033[0m  \033[2m\u2014 new session on " + m_pick_name_dev + "\033[0m\r\n\r\n";
+        o += "  name: " + m_pick_name + "\033[7m \033[0m\r\n\r\n";
+        o += "  \033[2menter create (empty = session-N) \u00b7 esc back\033[0m";
+        m_picker_pane->feed_data(o.data(), o.size());
+        m_needs_render = true;
+        return;
+    }
     int64_t now = (int64_t)time(nullptr) * 1000;
     std::string o = "\033[2J\033[H\r\n";
     o += "  \033[1mrivt\033[0m  \033[2m\u2014 connect\033[0m\r\n\r\n";
     for (int i = 0; i < (int)m_pick_entries.size(); i++) {
         const auto &e = m_pick_entries[i];
         const std::string &label = e.label;
+        bool local = e.kind == PickKind::Local;
+        bool child = e.kind == PickKind::Session || e.kind == PickKind::NewSession ||
+                     e.kind == PickKind::Info;
+        if (child) {
+            // Indented under the device; Info rows are dim and never selected.
+            std::string text = "      " + label;
+            std::string pad(text.size() < 30 ? 30 - text.size() : 0, ' ');
+            if (i == m_pick_sel) o += "  \033[7m" + text + pad + "\033[0m\r\n";
+            else if (e.kind == PickKind::Info) o += "  \033[2m" + text + "\033[0m\r\n";
+            else o += "  " + text + "\r\n";
+            continue;
+        }
         bool online = false;
-        if (!e.is_local)
+        if (!local)
             for (const auto &d : m_roster)
                 if (d.name == e.name && now - d.last_seen_ms < 90000) online = true;
         // Marker glyph occupies one column; label is ASCII. Pad the row
         // so the highlight bar is a clean rectangle.
-        const char *glyph = e.is_local ? " " : (online ? "\u25cf" : "\u25cb");
+        const char *glyph = local ? " " : (online ? "\u25cf" : "\u25cb");
         int width = 2 + (int)label.size();  // glyph + space + label
         std::string pad(width < 28 ? 28 - width : 0, ' ');
         if (i == m_pick_sel) {
@@ -534,12 +600,12 @@ void Window::picker_paint() {
             // or they'd clear the reverse attribute mid-line.
             o += "  \033[7m" + std::string(glyph) + " " + label + pad + "\033[0m\r\n";
         } else {
-            std::string cglyph = e.is_local ? " "
+            std::string cglyph = local ? " "
                 : (online ? "\033[32m\u25cf\033[0m" : "\033[2m\u25cb\033[0m");
             o += "  " + cglyph + " " + label + "\r\n";
         }
     }
-    o += "\r\n  \033[2m\u2191\u2193 select · enter connect · type to filter · esc close\033[0m";
+    o += "\r\n  \033[2m\u2191\u2193 select · \u2192 sessions · enter connect · type to filter · esc close\033[0m";
     if (!m_pick_filter.empty()) o += "\r\n\r\n  filter: " + m_pick_filter;
     m_picker_pane->feed_data(o.data(), o.size());
     m_needs_render = true;
@@ -547,22 +613,48 @@ void Window::picker_paint() {
 
 void Window::picker_key(const KeyEvent &key) {
     bool ctrl = key.mods & KeyMod::Ctrl;
+    if (m_pick_naming) {
+        if (key.keysym == XKB_KEY_Escape) { m_pick_naming = false; picker_paint(); return; }
+        if (key.keysym == XKB_KEY_Return) {
+            // Empty name: the daemon calls the session session-<id>.
+            std::string dev = m_pick_name_dev, name = m_pick_name;
+            m_pick_naming = false;
+            picker_stop();
+            if (on_pick_remote) on_pick_remote(dev, name, true, 0);
+            mark_closing("picker: handing off to remote window");
+            return;
+        }
+        if (key.keysym == XKB_KEY_BackSpace) {
+            // Drop one UTF-8 character (skip continuation bytes).
+            while (!m_pick_name.empty() && ((unsigned char)m_pick_name.back() & 0xC0) == 0x80)
+                m_pick_name.pop_back();
+            if (!m_pick_name.empty()) m_pick_name.pop_back();
+            picker_paint();
+            return;
+        }
+        if (!ctrl && !key.text.empty() && (unsigned char)key.text[0] >= 0x20 &&
+            key.text[0] != 0x7f && m_pick_name.size() < 64) {
+            m_pick_name += key.text;
+            picker_paint();
+        }
+        return;
+    }
     if (key.keysym == XKB_KEY_Escape) { request_close("picker: escape"); return; }
     if (key.keysym == XKB_KEY_Up || (ctrl && (key.keysym == XKB_KEY_p || key.keysym == XKB_KEY_P))) {
-        if (m_pick_sel > 0) m_pick_sel--;
-        picker_paint();
+        picker_move(-1);
         return;
     }
     if (key.keysym == XKB_KEY_Down || (ctrl && (key.keysym == XKB_KEY_n || key.keysym == XKB_KEY_N))) {
-        if (m_pick_sel < (int)m_pick_entries.size() - 1) m_pick_sel++;
-        picker_paint();
+        picker_move(+1);
         return;
     }
+    if (key.keysym == XKB_KEY_Right) { picker_expand(); return; }
+    if (key.keysym == XKB_KEY_Left) { picker_collapse(); return; }
     if (key.keysym == XKB_KEY_Return) { picker_select(); return; }
     if (key.keysym == XKB_KEY_Delete) {  // Delete removes the selected device
         if (m_pick_sel >= 0 && m_pick_sel < (int)m_pick_entries.size()) {
             const PickEntry &e = m_pick_entries[m_pick_sel];
-            if (!e.is_local && !m_picker_rendezvous.empty()) {
+            if (e.kind == PickKind::Device && !m_picker_rendezvous.empty()) {
                 auto id = net::Identity::load_or_create();
                 if (id) net::delete_device(m_picker_rendezvous, *id, e.name);
                 m_roster.erase(std::remove_if(m_roster.begin(), m_roster.end(),
@@ -585,6 +677,103 @@ void Window::picker_key(const KeyEvent &key) {
     }
 }
 
+bool Window::pick_selectable(int i) const {
+    return i >= 0 && i < (int)m_pick_entries.size() &&
+           m_pick_entries[i].kind != PickKind::Info;
+}
+
+void Window::picker_move(int dir) {
+    for (int i = m_pick_sel + dir; i >= 0 && i < (int)m_pick_entries.size(); i += dir) {
+        if (pick_selectable(i)) { m_pick_sel = i; break; }
+    }
+    picker_paint();
+}
+
+// Show the selected device's sessions. Only the device row (or one of its
+// own rows, which re-fetches nothing) triggers a fetch, and only one device
+// is expanded at a time, so at most one connection is ever in flight.
+void Window::picker_expand() {
+    if (m_pick_sel < 0 || m_pick_sel >= (int)m_pick_entries.size()) return;
+    const PickEntry &e = m_pick_entries[m_pick_sel];
+    if (e.kind != PickKind::Device || e.name == m_pick_expanded) return;
+    std::string name = e.name;
+    m_sess_client.reset();  // abandon any query for the previous device
+    m_pick_expanded = name;
+    m_sess_state = SessState::Loading;
+    m_sess_list.clear();
+    m_sess_error.clear();
+    picker_rebuild();
+    picker_paint();
+    if (on_pick_query) on_pick_query(name);
+    else picker_query_failed(name, "cannot list sessions here");
+}
+
+void Window::picker_collapse() {
+    if (m_pick_expanded.empty()) return;
+    // From a child row, land back on the device row.
+    std::string dev = m_pick_expanded;
+    m_sess_client.reset();
+    m_pick_expanded.clear();
+    m_sess_state = SessState::Idle;
+    m_sess_list.clear();
+    m_sess_error.clear();
+    if (!m_picker_active) return;
+    picker_rebuild();
+    for (int i = 0; i < (int)m_pick_entries.size(); i++)
+        if (m_pick_entries[i].kind == PickKind::Device && m_pick_entries[i].name == dev) {
+            m_pick_sel = i;
+            break;
+        }
+    picker_paint();
+}
+
+void Window::picker_query_failed(const std::string &device, const std::string &why) {
+    if (!m_picker_active || device != m_pick_expanded) return;
+    m_sess_state = SessState::Failed;
+    m_sess_error = why;
+    picker_rebuild();
+    picker_paint();
+}
+
+// Connect, say Hello, ask for the session list, and hang up. Runs on the
+// event loop like any RemoteClient, so a slow hole punch or TURN relay only
+// shows "connecting..." instead of freezing the window.
+void Window::picker_query_sessions(const std::string &device,
+                                   const std::vector<net::Candidate> &candidates,
+                                   const std::string &peer_sig_id,
+                                   const std::string &rendezvous) {
+    if (!m_picker_active || device != m_pick_expanded ||
+        m_sess_state != SessState::Loading)
+        return;  // collapsed or moved on while the lookup was pending
+    auto client = std::make_unique<RemoteClient>(m_loop);
+    RemoteClient *c = client.get();
+    c->on_hello_ok = [c]() { c->list_sessions(); };
+    c->on_session_list = [this, c, device](const std::vector<RemoteSessionInfo> &list) {
+        // We are inside c's read callback: close() parks the engine, and
+        // the object itself is only destroyed later from a key handler.
+        c->close();
+        if (!m_picker_active || device != m_pick_expanded) return;
+        m_sess_list = list;
+        m_sess_state = SessState::Ready;
+        picker_rebuild();
+        picker_paint();
+    };
+    c->on_disconnect = [this, device]() {
+        if (m_sess_state == SessState::Loading)
+            picker_query_failed(device, "unreachable");
+    };
+    m_sess_client = std::move(client);
+    RemoteEndpoint ep;
+    ep.candidates = candidates;
+    ep.peer_sig_id = peer_sig_id;
+    ep.rendezvous = rendezvous;
+    if (!c->connect(ep, false)) {
+        picker_query_failed(device, "unreachable");
+        return;
+    }
+    c->hello();
+}
+
 void Window::picker_refresh_roster() {
     if (!m_picker_active || m_picker_rendezvous.empty()) return;
     std::vector<net::RosterDevice> fresh;
@@ -597,6 +786,7 @@ void Window::picker_refresh_roster() {
 
 void Window::picker_stop() {
     m_picker_active = false;
+    m_sess_client.reset();
     if (m_picker_refresh_timer >= 0) {
         m_loop.remove_timer(m_picker_refresh_timer);
         m_picker_refresh_timer = -1;
@@ -606,8 +796,16 @@ void Window::picker_stop() {
 void Window::picker_select() {
     if (m_pick_sel < 0 || m_pick_sel >= (int)m_pick_entries.size()) return;
     PickEntry e = m_pick_entries[m_pick_sel];
+    if (e.kind == PickKind::Info) return;
+    if (e.kind == PickKind::NewSession) {
+        m_pick_naming = true;
+        m_pick_name.clear();
+        m_pick_name_dev = e.name;
+        picker_paint();
+        return;
+    }
     picker_stop();
-    if (e.is_local) {
+    if (e.kind == PickKind::Local) {
         // Turn the picker pane into a real local terminal in place.
         // Reset attributes, clear screen + scrollback, home the cursor
         // (the length was wrong before, leaving the cursor mid-screen).
@@ -618,8 +816,15 @@ void Window::picker_select() {
         m_needs_render = true;
     } else {
         // Hand off to a fresh remote window; close the picker.
-        std::string name = e.name;
-        if (on_pick_remote) on_pick_remote(name);
+        if (on_pick_remote) {
+            switch (e.kind) {
+            case PickKind::Session:  // that exact session (name is for the title)
+                on_pick_remote(e.name, e.session_name, false, e.session_id);
+                break;
+            default:  // device row: newest session
+                on_pick_remote(e.name, "", false, 0);
+            }
+        }
         mark_closing("picker: handing off to remote window");
     }
 }
@@ -687,19 +892,60 @@ void Window::handle_resize(int w, int h) {
     m_needs_render = true;
 }
 
+void Window::paste_text(Pane *target, const std::string &text) {
+    if (target->screen().bracketed_paste()) {
+        target->write("\033[200~");
+        target->write(text);
+        target->write("\033[201~");
+    } else {
+        target->write(text);
+    }
+    m_needs_render = true;
+}
+
 void Window::paste_into(Pane *target, bool primary) {
     if (!target) return;
-    m_platform->request_clipboard(primary, [this, target, alive = target->alive_token()]
+    m_platform->request_clipboard(primary, [this, target, primary, alive = target->alive_token()]
                                           (const std::string &text) {
-        if (text.empty() || alive.expired()) return;
-        if (target->screen().bracketed_paste()) {
-            target->write("\033[200~");
-            target->write(text);
-            target->write("\033[201~");
-        } else {
-            target->write(text);
+        if (alive.expired()) return;
+        if (!text.empty()) { paste_text(target, text); return; }
+        // No text: an image on the clipboard pastes as the path of a file
+        // holding it, on whichever machine the shell runs (screenshot ->
+        // Claude Code, an image viewer, scp...). Text always wins, so
+        // copying from a browser (text + image) is unaffected.
+        if (!primary) paste_image(target);
+    });
+}
+
+void Window::paste_image(Pane *target) {
+    // tmux panes may live anywhere (tmux -CC over ssh): no safe place.
+    if (m_tmux_controller && m_tmux_controller->is_active()) return;
+    m_platform->request_clipboard_data("image/png", false,
+            [this, target, alive = target->alive_token()](const std::string &png) {
+        if (png.empty() || alive.expired()) return;
+        if (m_remote_controller) {
+            show_toast("Uploading image (" + std::to_string(png.size() / 1024) + " KB)\u2026");
+            m_remote_controller->upload("png", png,
+                    [this, target, alive](const std::string &path, const std::string &err) {
+                if (path.empty()) {
+                    rivt::logmsg("window(%p): image paste: %s\n", (void *)this, err.c_str());
+                    show_toast("Image paste failed: " + err);
+                    return;
+                }
+                m_toast.clear();
+                m_needs_render = true;
+                if (!alive.expired()) paste_text(target, path);
+            });
+            return;
         }
-        m_needs_render = true;
+        std::string err;
+        std::string path = save_paste_file(local_paste_dir(), "png", png, err);
+        if (path.empty()) {
+            rivt::logmsg("window(%p): image paste: %s\n", (void *)this, err.c_str());
+            show_toast("Image paste failed: " + err);
+            return;
+        }
+        paste_text(target, path);
     });
 }
 

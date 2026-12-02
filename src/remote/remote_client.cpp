@@ -1,4 +1,5 @@
 #include "remote/remote_client.h"
+#include <algorithm>
 #include "core/debug.h"
 #include "proto/frame.h"
 #include "proto/messages.h"
@@ -436,6 +437,7 @@ void RemoteClient::adopt_probe(size_t idx) {
         // fail() must see connected()==true to run; close() clears the conn.
         fail();
     };
+    m_quic->on_drained = [this](net::QuicEngine::Conn *) { fwd_resume_reads(); };
     if (!m_pending_out.empty()) {
         m_quic->send(m_quic_conn, 0, m_pending_out.data(), m_pending_out.size());
         m_pending_out.clear();
@@ -496,6 +498,7 @@ bool RemoteClient::connect(const std::string &path, bool autostart) {
 void RemoteClient::close() {
     disarm_ack_probe();
     agent_close_all();
+    fwd_close_all();
     m_qin.clear();
     m_pane_stream.clear();
     m_in_seq.clear();
@@ -615,6 +618,8 @@ void RemoteClient::process_buffer(std::string &in, uint64_t quic_stream) {
             m_pane_stream[h.channel] = quic_stream;
         if (h.channel == 0) {
             dispatch_control(h.type, payload, h.len);
+        } else if (h.channel >= proto::FWD_CHANNEL_MIN) {
+            handle_fwd(h.channel, h.type, payload, h.len);
         } else if (h.type == proto::PANE_OUT) {
             auto oit = m_pane_off.find(h.channel);
             if (oit != m_pane_off.end()) oit->second += h.len;
@@ -652,6 +657,7 @@ void RemoteClient::dispatch_control(uint16_t type, const uint8_t *data, size_t l
     case MsgType::HelloOk: {
         uint32_t ver = r.u32();
         uint32_t epoch = r.remaining() >= 4 ? r.u32() : 0;
+        m_daemon_caps = r.remaining() >= 4 ? r.u32() : 0;
         if (epoch != m_daemon_epoch) {
             // Different daemon lifetime: our pane offsets are meaningless.
             m_pane_off.clear();
@@ -684,6 +690,12 @@ void RemoteClient::dispatch_control(uint16_t type, const uint8_t *data, size_t l
         uint32_t sid = r.u32(), pane = r.u32();
         std::string err = r.str();
         if (r.ok && on_session_created) on_session_created(sid, pane, err);
+        break;
+    }
+    case MsgType::UploadDone: {
+        uint32_t id = r.u32();
+        std::string path = r.str(), err = r.str();
+        if (r.ok && on_upload_done) on_upload_done(id, path, err);
         break;
     }
     case MsgType::AttachOk: {
@@ -852,6 +864,180 @@ void RemoteClient::agent_close_all() {
     m_agent.clear();
 }
 
+// ---------------- X11 forwarding ----------------
+
+bool RemoteClient::s_forward_x11 = false;
+
+// Queue limits for reading from the X server, unix transport (QUIC uses
+// the engine's own marks, resumed via on_drained).
+static constexpr size_t FWD_UNIX_HIGH_WATER = 2 << 20;
+static constexpr size_t FWD_UNIX_LOW_WATER = 512 << 10;
+static constexpr size_t FWD_OUT_MAX = 32 << 20;
+
+bool RemoteClient::fwd_over(bool high) const {
+    if (m_quic_conn)
+        return m_quic_conn->queued() > (high ? net::QuicEngine::SEND_HIGH_WATER
+                                             : net::QuicEngine::SEND_LOW_WATER);
+    return m_out.size() - m_out_off > (high ? FWD_UNIX_HIGH_WATER : FWD_UNIX_LOW_WATER);
+}
+
+void RemoteClient::handle_fwd(uint16_t ch, uint16_t type, const uint8_t *data, size_t len) {
+    if (type == proto::FWD_OPEN) {
+        fwd_open(ch, len >= 1 ? data[0] : 0);
+        return;
+    }
+    auto it = m_fwd.find(ch);
+    if (it == m_fwd.end()) return;
+    FwdBridge &b = it->second;
+    if (type == proto::FWD_DATA) {
+        if (b.fd < 0) return;
+        std::string chunk;
+        if (b.setup && !b.setup->done()) {
+            // The X client's setup request: put our display's auth in.
+            if (!b.setup->feed(data, len, chunk)) {
+                rivt::logmsg("rivt: X11 forward: malformed connection setup, closing\n");
+                fwd_local_closed(ch);
+                return;
+            }
+            b.out += chunk;
+        } else {
+            b.out.append((const char *)data, len);
+        }
+        fwd_flush(b);
+        if (b.out.size() - b.out_off > FWD_OUT_MAX) {
+            rivt::logmsg("rivt: X11 forward: local X server not reading, closing\n");
+            fwd_local_closed(ch);
+        }
+    } else if (type == proto::FWD_CLOSE) {
+        if (b.fd >= 0) fwd_flush(b);  // best effort: the X client's last requests
+        fwd_local_closed(ch);
+        m_fwd.erase(ch);
+    }
+}
+
+void RemoteClient::fwd_open(uint16_t ch, uint8_t kind) {
+    if (m_fwd.count(ch)) return;  // daemon bug: channel still in use
+    FwdBridge &b = m_fwd[ch];
+    std::string display = kind == proto::FWD_KIND_X11 && s_forward_x11
+                              ? net::x11::local_display() : std::string();
+    if (display.empty()) {
+        dbg("x11: channel %u refused (%s)", ch,
+            kind != proto::FWD_KIND_X11 ? "unknown kind"
+            : !s_forward_x11 ? "forwarding off" : "no local display");
+        if (kind == proto::FWD_KIND_X11 && s_forward_x11)
+            rivt::logmsg("rivt: X11 forward refused: no local display (DISPLAY unset%s)\n",
+#ifdef __APPLE__
+                         "; is XQuartz installed?"
+#else
+                         ""
+#endif
+            );
+        fwd_local_closed(ch);
+        return;
+    }
+    std::string number, err;
+    int fd = net::x11::connect_display(display, number, err);
+    if (fd < 0) {
+        rivt::logmsg("rivt: X11 forward refused: %s\n", err.c_str());
+        fwd_local_closed(ch);
+        return;
+    }
+    std::string name, data;
+    net::x11::find_cookie(number, name, data);  // none: the server may not want one
+    b.fd = fd;
+    b.setup = std::make_unique<net::x11::SetupRewriter>(name, data);
+    m_loop.add_fd(fd, [this, ch](uint32_t ev) { fwd_event(ch, ev); });
+    dbg("x11: channel %u -> %s%s", ch, display.c_str(), name.empty() ? " (no cookie)" : "");
+}
+
+void RemoteClient::fwd_interest(FwdBridge &b) {
+    m_loop.modify_fd(b.fd, (b.read_paused ? 0 : EV_READ) | (b.write_armed ? EV_WRITE : 0));
+}
+
+void RemoteClient::fwd_event(uint16_t ch, uint32_t ev) {
+    auto it = m_fwd.find(ch);
+    if (it == m_fwd.end() || it->second.fd < 0) return;
+    FwdBridge &b = it->second;
+    if (ev & EV_WRITE) fwd_flush(b);
+    bool hup = ev & (EV_HUP | EV_ERR);
+    if ((ev & EV_READ) || hup) {
+        uint8_t buf[65536];
+        for (;;) {
+            if (!hup && fwd_over(true)) {
+                b.read_paused = true;
+                fwd_interest(b);
+                break;
+            }
+            ssize_t n = recv(b.fd, buf, sizeof buf, 0);
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                fwd_local_closed(ch);
+                return;
+            }
+            send_frame(ch, proto::FWD_DATA, buf, (size_t)n);
+            if (!connected()) return;
+        }
+    }
+    if (hup) fwd_local_closed(ch);
+}
+
+void RemoteClient::fwd_flush(FwdBridge &b) {
+    while (b.out_off < b.out.size()) {
+        ssize_t n = ::send(b.fd, b.out.data() + b.out_off, b.out.size() - b.out_off,
+                           MSG_NOSIGNAL);
+        if (n > 0) { b.out_off += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        break;  // EAGAIN, or a hard error that surfaces as HUP
+    }
+    if (b.out_off == b.out.size()) {
+        b.out.clear();
+        b.out_off = 0;
+    }
+    bool want = b.out_off < b.out.size();
+    if (want != b.write_armed) {
+        b.write_armed = want;
+        fwd_interest(b);
+    }
+}
+
+void RemoteClient::fwd_local_closed(uint16_t ch) {
+    auto it = m_fwd.find(ch);
+    if (it == m_fwd.end()) return;
+    FwdBridge &b = it->second;
+    if (b.fd >= 0) {
+        m_loop.remove_fd(b.fd);
+        ::close(b.fd);
+        b.fd = -1;
+        b.out.clear();
+        b.out_off = 0;
+    }
+    if (!b.sent_close) {
+        b.sent_close = true;
+        static const uint8_t none = 0;
+        send_frame(ch, proto::FWD_CLOSE, &none, 0);
+    }
+}
+
+void RemoteClient::fwd_resume_reads() {
+    if (m_fwd.empty() || fwd_over(false)) return;
+    for (auto &[ch, b] : m_fwd)
+        if (b.fd >= 0 && b.read_paused) {
+            b.read_paused = false;
+            fwd_interest(b);
+        }
+}
+
+void RemoteClient::fwd_close_all() {
+    // The connection is gone with its streams: nothing to notify.
+    for (auto &[ch, b] : m_fwd)
+        if (b.fd >= 0) {
+            m_loop.remove_fd(b.fd);
+            ::close(b.fd);
+        }
+    m_fwd.clear();
+}
+
 void RemoteClient::send_frame(uint16_t channel, uint16_t type, const void *data, size_t len) {
     uint8_t hdr[proto::FRAME_HEADER_SIZE];
     proto::encode_frame_header(hdr, {(uint32_t)len, channel, type});
@@ -894,6 +1080,7 @@ void RemoteClient::flush() {
         m_out.clear();
         m_out_off = 0;
     }
+    if (!m_fwd.empty()) fwd_resume_reads();
     bool want = m_out_off < m_out.size();
     if (want != m_write_armed) {
         m_write_armed = want;
@@ -915,9 +1102,26 @@ void RemoteClient::resize_pane(uint32_t pane_id, int dx, int dy) {
     send_control((uint16_t)MsgType::ResizePane, w);
 }
 
+uint32_t RemoteClient::upload_file(const std::string &ext, const std::string &data) {
+    uint32_t id = m_next_upload++;
+    size_t off = 0;
+    do {
+        size_t n = std::min(proto::UPLOAD_CHUNK, data.size() - off);
+        proto::Writer w;
+        w.u32(id);
+        w.u8(off + n >= data.size() ? 1 : 0);
+        w.str(ext);
+        w.bytes(data.data() + off, n);
+        send_control((uint16_t)MsgType::UploadChunk, w);
+        off += n;
+    } while (off < data.size());
+    return id;
+}
+
 void RemoteClient::hello() {
     proto::Writer w;
     w.u32(proto::PROTO_VERSION);
+    w.u32(s_forward_x11 ? proto::CCAP_X11 : 0);
     send_control((uint16_t)MsgType::Hello, w);
 }
 

@@ -24,9 +24,13 @@ public:
     ~RemoteController();
 
     static constexpr uint32_t ATTACH_NEWEST = 0xffffffff;
+    // Attach to the session named by set_target_name(), creating it
+    // under that name if the daemon has none.
+    static constexpr uint32_t ATTACH_NAMED = 0xfffffffe;
 
-    // Attach to session target_sid, a fresh session if 0, or the newest
-    // existing session (creating one if none) with ATTACH_NEWEST.
+    // Attach to session target_sid, a fresh session if 0, the newest
+    // existing session (creating one if none) with ATTACH_NEWEST, or the
+    // set_target_name() session with ATTACH_NAMED.
     // cols/rows: our window's grid; the daemon layout is sized to it.
     // kill_on_close: throwaway session — a clean window close kills it
     // (plain rivt semantics). A crash sends nothing, so it survives.
@@ -34,11 +38,27 @@ public:
                     int content_x, int content_y, uint32_t target_sid,
                     bool kill_on_close);
 
+    // Session name for ATTACH_NAMED, and the name given to a session
+    // created with target_sid 0. Set before initialize().
+    void set_target_name(const std::string &name) { m_target_name = name; }
+
+    // Upload pasted data to the daemon; cb(path, "") with the file's
+    // server-side path, or cb("", error). Fails at once when not attached
+    // or the daemon predates CAP_UPLOAD, and after a timeout if no reply.
+    using UploadCallback = std::function<void(const std::string &path,
+                                              const std::string &error)>;
+    void upload(const std::string &ext, const std::string &data, UploadCallback cb);
+
     // Called by Window on a clean close (close button, quit).
     void notify_window_closing();
 
-    // Display name of the peer, for the window-title status.
-    void set_peer_name(const std::string &name) { m_peer_name = name; }
+    // Display name of the peer (device), for the window-title status.
+    void set_peer_name(const std::string &host) { m_peer_host = host; update_peer_name(); }
+    // Session shown after the device ("host / session"). Set up front when
+    // the name is known; otherwise filled in from the session list after
+    // attach (the daemon names unnamed sessions session-<id>).
+    void set_session_label(const std::string &s) { m_session_label = s; update_peer_name(); }
+    // The composed "host" or "host / session" label.
     const std::string &peer_name() const { return m_peer_name; }
     void handle_resize(int cols, int rows, int cell_w, int cell_h,
                        int content_x, int content_y);
@@ -88,6 +108,10 @@ private:
     bool m_active = false;
     bool m_kill_on_close = false;
     uint32_t m_target_sid = 0;
+    std::string m_target_name;
+    struct PendingUpload { UploadCallback cb; int timer = -1; };
+    std::unordered_map<uint32_t, PendingUpload> m_uploads;
+    void finish_upload(uint32_t id, const std::string &path, const std::string &err);
     uint32_t m_session_id = 0;
     std::unordered_map<uint32_t, Tab *> m_windows;     // wid -> tab
     std::unordered_map<uint32_t, PaneEntry> m_pane_map;
@@ -114,7 +138,13 @@ private:
     bool m_asleep = false;  // sticky until a real Wake event
     int m_reconnect_timer = -1;
     int m_reconnect_attempts = 0;
-    std::string m_peer_name;
+    std::string m_peer_host;
+    std::string m_session_label;
+    std::string m_peer_name;  // composed from the two above
+    void update_peer_name() {
+        m_peer_name = m_session_label.empty() ? m_peer_host
+                                              : m_peer_host + " / " + m_session_label;
+    }
     std::string m_last_suffix;
     int m_status_timer = -1;
 

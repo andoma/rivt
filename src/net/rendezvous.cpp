@@ -12,6 +12,7 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <cctype>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -36,6 +37,28 @@ std::string rendezvous_url() {
     while (!url.empty() && (url.back() == '\n' || url.back() == '\r' || url.back() == '/'))
         url.pop_back();
     return url;
+}
+
+bool config_switch(const std::string &name) {
+    std::string env = "RIVT_";
+    for (char ch : name) env += ch == '-' ? '_' : (char)toupper((unsigned char)ch);
+    std::string val;
+    if (const char *e = getenv(env.c_str())) {
+        val = e;
+    } else {
+        const char *cfg = getenv("XDG_CONFIG_HOME");
+        std::string path = cfg && *cfg ? std::string(cfg) + "/rivt/" + name
+                                       : std::string(getenv("HOME") ? getenv("HOME") : ".") +
+                                             "/.config/rivt/" + name;
+        FILE *f = fopen(path.c_str(), "re");
+        if (!f) return false;
+        char line[64] = {0};
+        if (fgets(line, sizeof line, f)) val = line;
+        fclose(f);
+    }
+    while (!val.empty() && isspace((unsigned char)val.back())) val.pop_back();
+    for (auto &ch : val) ch = (char)tolower((unsigned char)ch);
+    return val.empty() || val == "1" || val == "on" || val == "yes" || val == "true";
 }
 
 bool set_rendezvous_url(const std::string &url) {

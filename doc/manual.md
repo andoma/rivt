@@ -29,7 +29,19 @@ set.
 
 Deploy it once from `spike/rendezvous/` (`wrangler deploy`) and note its
 URL, e.g. `https://rivt-rendezvous.<you>.workers.dev`. You never type
-this URL on most devices: it travels inside pairing codes.
+this URL on most devices: it travels inside pairing codes. A brand-new
+`workers.dev` subdomain can take a few minutes to get its TLS
+certificate; until then HTTPS requests fail with a handshake error.
+
+Then give the Worker a Cloudflare TURN key, so devices that cannot reach
+each other directly or by hole punching can fall back to a relay. Create
+one under **Realtime → TURN Server** in the dashboard and store it:
+```
+wrangler secret put TURN_KEY_ID
+wrangler secret put TURN_KEY_API_TOKEN
+```
+Without it, `/turn/credentials` returns an error and connections across
+NATs or corporate firewalls fail with "no punched/relayed path".
 
 The very first device you set up (server or client, doesn't matter)
 **founds** the set: at its join prompt, press Enter instead of pasting
@@ -165,6 +177,17 @@ The session lives in the server's `rivtd`: drop the connection or close
 the window and it keeps running; reconnect and it's exactly as you left
 it, scrollback and split layout restored.
 
+A server can hold any number of sessions. To keep one per task, each in
+its own window, name them:
+```
+rivt --connect devbox --session backend   # attach to "backend", creating it if missing
+rivt --connect devbox --session infra     # a second, independent session
+rivt --connect devbox --new               # always start a new unnamed session
+```
+The session name shows in the window title. Names are not unique on the
+daemon: if two sessions share one (say, two windows created it at the
+same moment), `--session` attaches to the newest.
+
 ### Client admin
 ```
 rivt pair              # mint a code to add another device
@@ -189,6 +212,38 @@ Applies to any rivt window, local or connected to a server:
 | Ctrl+Shift+C / V | copy / paste |
 | Ctrl+Shift + / − / 0 | font size up / down / reset |
 
+**Pasting images.** When the clipboard holds an image and no text,
+paste saves the image to a file and pastes the file's path instead. In a
+window connected to a server, the file is created *on the server*
+(`paste/` next to the daemon socket, e.g. `/run/rivt-<uid>/paste/`), so
+programs there can open it: paste a screenshot into Claude Code running
+on the server and it attaches the image. In a local window the file goes
+to `$TMPDIR/rivt-paste` (macOS) or `$XDG_RUNTIME_DIR/rivt/paste` (Linux).
+Files are private to you and deleted after a day. Needs a rivtd that
+supports uploads; an older one shows a notice instead. Not available in
+tmux windows.
+
+**X11 forwarding.** Like `ssh -Y`: X programs started in a session on a
+server (`xeyes`, a plot window, `gitk`) open their windows on the display
+of the machine you are sitting at. Off by default on both ends:
+
+- On the server, `touch ~/.config/rivt/serve-x11`. Sessions created
+  after that get `DISPLAY=:10` (or the next free number), served by
+  rivtd. Sessions that already exist keep running without X11, because
+  their shells' environment is fixed.
+- On the client, start with `rivt --connect <name> --forward-x11`, or
+  `touch ~/.config/rivt/forward-x11` to always allow it. On Linux it uses
+  your `$DISPLAY` (Xorg, or XWayland under Wayland). On macOS it needs
+  XQuartz.
+
+This gives the server full access to your display, including what you
+type in other windows, so turn it on only for servers you trust. Your X
+cookie never leaves your machine: the server needs none, and rivt adds
+your local cookie to each connection. X programs exit when the window
+that forwards them disconnects or detaches, as with ssh. Expect the speed
+of `ssh -Y` over the same network: fine for dialogs, terminals and plots,
+slow for browsers.
+
 ---
 
 ## Reference
@@ -198,6 +253,8 @@ Applies to any rivt window, local or connected to a server:
 - `~/.local/state/rivt/device_cert.pem` — self-signed cert
 - `~/.local/state/rivt/membership.log` — the verified device set
 - `~/.config/rivt/rendezvous` — rendezvous URL (one line)
+- `~/.config/rivt/serve-x11`: server: give new sessions an X11 display
+- `~/.config/rivt/forward-x11`: client: forward X11 (as `--forward-x11`)
 - `~/.config/rivt/authorized_certs.pem` — QUIC trust bundle, derived
   from the membership log (never hand-edited)
 - `$XDG_RUNTIME_DIR/rivt/daemon.sock` — local daemon socket (server)
@@ -207,6 +264,8 @@ Applies to any rivt window, local or connected to a server:
 - `RIVT_STATE_DIR`, `XDG_CONFIG_HOME` — relocate state/config
 - `RIVT_QUIC_IDLE_MS` — QUIC idle timeout (default 60000)
 - `RIVT_QUIC_DEBUG=1` — QUIC packet/event trace to stderr
+- `RIVT_SERVE_X11`, `RIVT_FORWARD_X11`: `1`/`0` override the files
+  above
 
 ### Identity
 Delete `device_key.pem` for a fresh identity (must re-pair). Delete only
@@ -217,11 +276,8 @@ you built before certs carried a unique subject).
 
 ## Current limitations
 
-- **Direct reachability only.** A client reaches a server when the
-  server's advertised address is reachable (same LAN, or a public /
-  port-forwarded `udp/7433`). NAT / jump-host traversal is in progress.
-- **Membership reload.** Enroll a server before starting its daemon, or
-  restart the daemon after pairing, until in-place membership reload
-  lands.
+- **UDP only.** Direct, hole-punched and TURN-relayed paths all use
+  UDP; the TURN client ignores TCP/TLS relay URLs, so a network that
+  blocks outbound UDP entirely cannot connect.
 - **Kitty graphics** are not carried in remote snapshots (they reappear
   when the app redraws).
